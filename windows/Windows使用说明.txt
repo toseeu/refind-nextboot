@@ -2,9 +2,13 @@
 ======================================================
 
 【文件】
-  refind-next.bat   —— 双击运行，只负责申请管理员权限 + 启动 ps1
-  refind-next.ps1   —— 全部逻辑（UTF-8 带 BOM，PowerShell 5.1 必需）
-  两个文件放同一个文件夹即可。HTA 与一体式 bat 均已弃用，仓库中不再提供。
+  refind-next.bat       —— 双击运行，只负责申请管理员权限 + 启动 ps1
+  refind-next.ps1       —— 全部逻辑（UTF-8 带 BOM，PowerShell 5.1 必需；
+                             同时提供 app-* 结构化子命令供 GUI 版调用）
+  NextBoot-GUI.exe      —— 原生窗口版，鼠标操作（见下方 GUI 版章节）
+  NextBoot.exe          —— 单文件控制台版，键盘菜单（见下方单文件 exe 版章节）
+  NextBoot-source.ps1   —— exe 内嵌 ps1 的维护副本，日常不用管。
+  分离版两个文件放同一个文件夹即可。HTA 与一体式 bat 均已弃用，仓库中不再提供。
 
 【怎么用】
   1. 把上面两个文件复制到桌面或任意文件夹（保持同目录）。
@@ -48,6 +52,47 @@
   NextBoot-source.ps1 是维护用源码副本，日常不用管。
 
 
+
+======================================================
+GUI 版（NextBoot-GUI.exe）—— 鼠标操作，推荐普通用户
+======================================================
+
+【文件】
+  NextBoot-GUI.exe —— 原生 Windows 窗口，双击即可，全程鼠标点选。
+
+【怎么用】
+  1. 把 NextBoot-GUI.exe 复制到桌面或任意文件夹。
+  2. 双击 → UAC 管理员确认 → 点“是” → 弹出原生窗口。
+  3. 窗口列出 rEFInd 配置里的启动项，当前启动项自动高亮（自动隐藏 disabled 示例项）。
+  4. 选中一项后点按钮：
+       - 仅设置下次启动：只改下一次，不重启。
+       - 设置并立即重启：会再弹一次确认框，然后写入并重启。
+       - 刷新列表：配置改过之后重新读取。
+  5. 其它按钮：捕获当前启动项、删除自定义记录、查看状态、退出。
+
+【原理】
+  GUI 是一个 C# WinForms 窗体，内嵌了带 app-* 子命令的 refind-next.ps1。
+  窗口启动时调 ps1 的 app-list 拿结构化启动项列表（制表符分隔），
+  点按钮时调 app-set / app-capture / app-delete 等子命令。
+  所有 EFI 读写逻辑仍然只在 ps1 这一份代码里，和分离版、单文件 exe 版共用。
+  提权方式和 NextBoot.exe 相同：C# 检测管理员权限，不足时以 runas 重启自己
+  弹一次 UAC（新旧两个 exe 行为一致）。
+
+【重要：真机验证状态】
+  本 GUI exe 在构建环境里通过了编译、结构检查和列表解析单元测试，
+  但构建环境没有 Windows 桌面与 PowerShell 引擎，窗口的实际显示效果、
+  按钮点击行为尚未在真机验证。首次使用建议在非关键场景先试“仅设置下次启动”，
+  确认正常后再用“设置并立即重启”。
+
+【exe 是怎么造出来的】
+  源码在 exe-src/NextBootGui.cs，manifest 复用 NextBoot.manifest，图标用 assets/app.ico。
+  编译时需 .NET Framework 4.0 参考程序集（含 System.Windows.Forms.dll / System.Drawing.dll），
+  可从 NuGet 包 Microsoft.NETFramework.ReferenceAssemblies.net40 获取：
+    csc /target:winexe /optimize+ /platform:anycpu /win32icon:app.ico \
+      /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.dll \
+      /resource:NextBoot-source.ps1,NextBootGui.refind-next.ps1 \
+      /out:NextBoot-GUI.exe NextBootGui.cs
+
 ======================================================
 单文件 exe 版（推荐）
 ======================================================
@@ -73,10 +118,11 @@
       /resource:refind-next.ps1,NextBoot.refind-next.ps1 /out:NextBoot.exe NextBoot.cs
   图标源是 assets/refind-edit-boot-wrench-icon.svg。
 
-【exe 与分离版怎么选】
-  - 想要单文件、双击即用 → NextBoot.exe
-  - 想改逻辑后不用重新编译 → refind-next.bat + refind-next.ps1
-  两者功能完全一致，共用同一份 ps1 逻辑。
+【三种形态怎么选】
+  - 普通用户 / 只想鼠标点选 → NextBoot-GUI.exe（原生窗口）
+  - 喜欢键盘菜单 / 单文件控制台 → NextBoot.exe
+  - 极客 / 想改逻辑不用重新编译 → refind-next.bat + refind-next.ps1
+  三者共用同一份 ps1 逻辑，功能一致，只是交互方式不同。
 
 
 ======================================================

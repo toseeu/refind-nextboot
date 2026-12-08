@@ -51,7 +51,7 @@ refind-nextboot/
 ├── macos/             refind-next.py + refind-next-mac.command
 │   └── app-src/       NextBoot.app 的 AppleScript / plist / launch 源码与 build-app.sh
 ├── linux/             refind-next.py + refind-next-linux.sh + install-linux.sh + 使用说明
-├── windows/           NextBoot.exe + refind-next.bat/.ps1 + 源码 + 诊断脚本 + 使用说明
+├── windows/           NextBoot-GUI.exe + NextBoot.exe + refind-next.bat/.ps1 + 源码 + 诊断脚本
 └── .github/workflows/ 语法检查 CI（bash / Python / PowerShell / AppleScript）
 ```
 
@@ -75,8 +75,11 @@ sudo python3 macos/refind-next.py
 
 ### Windows
 
-- 双击 `windows/NextBoot.exe`：自动请求管理员权限，单文件最省事。
-- 或把 `windows/refind-next.bat` 和 `windows/refind-next.ps1` 放同目录，双击 bat。
+- 双击 `windows/NextBoot-GUI.exe`：**原生窗口、鼠标点选**，普通用户首选。
+- 双击 `windows/NextBoot.exe`：单文件控制台版，键盘菜单。
+- 或把 `windows/refind-next.bat` 和 `windows/refind-next.ps1` 放同目录，双击 bat（极客版，改逻辑无需重编译）。
+
+> 三者共用同一份 ps1 逻辑，功能一致，只是交互方式不同。GUI 版尚未在真机验证窗口显示，首次使用建议先试「仅设置下次启动」。
 
 > ps1 必须保持 **UTF-8 BOM + CRLF**，否则 PowerShell 5.1 会误读中文并破坏语法。
 

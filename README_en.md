@@ -49,7 +49,7 @@ refind-nextboot/
 ├── macos/             refind-next.py + refind-next-mac.command
 │   └── app-src/       AppleScript / plist / launch sources for NextBoot.app + build-app.sh
 ├── linux/             refind-next.py + self-elevating script + desktop installer + docs
-├── windows/           NextBoot.exe + refind-next.bat/.ps1 + sources + diagnostics + docs
+├── windows/           NextBoot-GUI.exe + NextBoot.exe + refind-next.bat/.ps1 + sources + diagnostics
 └── .github/workflows/ Syntax-check CI (bash / Python / PowerShell / AppleScript)
 ```
 
@@ -73,8 +73,11 @@ sudo python3 macos/refind-next.py
 
 ### Windows
 
-- Double-click `windows/NextBoot.exe`: it requests administrator rights and needs no bat.
-- Or place `windows/refind-next.bat` and `windows/refind-next.ps1` in the same folder and double-click the bat.
+- Double-click `windows/NextBoot-GUI.exe`: a **native window with mouse-only controls**, recommended for most users.
+- Double-click `windows/NextBoot.exe`: single-file console version with a keyboard menu.
+- Or place `windows/refind-next.bat` and `windows/refind-next.ps1` in the same folder and double-click the bat (for tinkerers; edit logic without recompiling).
+
+> All three share the same ps1 logic and behave identically — only the interface differs. The GUI build has not been verified on a real Windows desktop yet; first try "set only" before using "set and reboot".
 
 > The ps1 must stay **UTF-8 with BOM + CRLF**, otherwise PowerShell 5.1 misreads Chinese text and breaks the syntax.
 
