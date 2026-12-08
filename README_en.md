@@ -1,5 +1,9 @@
 # refind-nextboot
 
+<p align="center">
+  <img src="assets/icon_128.png" alt="NextBoot logo" width="128">
+</p>
+
 [简体中文](README.md) · English
 
 > On macOS, Windows, and Linux, choose which OS boots **next time**. When you do nothing, rEFInd keeps its usual “boot the last system again” behavior.

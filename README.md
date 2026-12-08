@@ -1,5 +1,9 @@
 # refind-nextboot
 
+<p align="center">
+  <img src="assets/icon_128.png" alt="NextBoot logo" width="128">
+</p>
+
 [English](README_en.md) · 简体中文
 
 > 在 macOS / Windows / Linux 上，一键决定「下次开机进哪个系统」；不运行它时，rEFInd 仍按“默认进入上次系统”的习惯工作。
