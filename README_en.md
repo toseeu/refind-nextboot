@@ -41,10 +41,12 @@ On a multi-boot machine with [rEFInd](https://www.rodsbooks.com/refind/), you us
 
 ```text
 refind-nextboot/
-├── assets/    SVG/PNG/icns/ico sources and rebuild scripts
-├── macos/     refind-next.py + refind-next-mac.command
-├── linux/     refind-next.py + self-elevating script + desktop installer + docs
-└── windows/   NextBoot.exe + refind-next.bat/.ps1 + sources + diagnostics + docs
+├── assets/            SVG/PNG/icns/ico sources and rebuild scripts
+├── macos/             refind-next.py + refind-next-mac.command
+│   └── app-src/       AppleScript / plist / launch sources for NextBoot.app + build-app.sh
+├── linux/             refind-next.py + self-elevating script + desktop installer + docs
+├── windows/           NextBoot.exe + refind-next.bat/.ps1 + sources + diagnostics + docs
+└── .github/workflows/ Syntax-check CI (bash / Python / PowerShell / AppleScript)
 ```
 
 ## Quick start

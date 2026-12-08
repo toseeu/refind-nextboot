@@ -43,10 +43,12 @@
 
 ```text
 refind-nextboot/
-├── assets/    图标源 SVG、各尺寸 PNG、icns/ico、重建脚本
-├── macos/     refind-next.py + refind-next-mac.command
-├── linux/     refind-next.py + refind-next-linux.sh + install-linux.sh + 使用说明
-└── windows/   NextBoot.exe + refind-next.bat/.ps1 + 源码 + 诊断脚本 + 使用说明
+├── assets/            图标源 SVG、各尺寸 PNG、icns/ico、重建脚本
+├── macos/             refind-next.py + refind-next-mac.command
+│   └── app-src/       NextBoot.app 的 AppleScript / plist / launch 源码与 build-app.sh
+├── linux/             refind-next.py + refind-next-linux.sh + install-linux.sh + 使用说明
+├── windows/           NextBoot.exe + refind-next.bat/.ps1 + 源码 + 诊断脚本 + 使用说明
+└── .github/workflows/ 语法检查 CI（bash / Python / PowerShell / AppleScript）
 ```
 
 ## 快速开始
