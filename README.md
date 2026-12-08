@@ -10,6 +10,10 @@
 
 ---
 
+## 关于 rEFInd
+
+本项目是 rEFInd 的辅助工具，**不是 rEFInd 本体**。如果你还没安装它，请先到 [rEFInd 官网](https://www.rodsbooks.com/refind/) 或 [SourceForge 下载页](https://sourceforge.net/projects/refind/) 获取。
+
 ## 它解决什么
 
 多系统机器装了 rEFInd 后，通常希望平时保持“上次进哪个系统，下次还进哪个”。

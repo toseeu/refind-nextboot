@@ -10,9 +10,13 @@ Platforms: **macOS** · **Windows** · **Linux**　|　License: Apache-2.0
 
 ---
 
+## About rEFInd
+
+This project is a companion tool for rEFInd, **not rEFInd itself**. If you have not installed it yet, get it from the [official rEFInd site](https://www.rodsbooks.com/refind/) or the [SourceForge download page](https://sourceforge.net/projects/refind/).
+
 ## What it solves
 
-On a multi-boot machine with rEFInd, you usually want the default to stay with whichever OS you booted last. But sometimes you need to switch **once** to another OS, then return to the old habit after that reboot.
+On a multi-boot machine with [rEFInd](https://www.rodsbooks.com/refind/), you usually want the default to stay with whichever OS you booted last. But sometimes you need to switch **once** to another OS, then return to the old habit after that reboot.
 
 `refind-nextboot` does exactly that: it changes rEFInd's `PreviousBoot` so the next boot enters the OS you picked. After that OS starts, rEFInd writes the real entry name back by itself — nothing to undo.
 
