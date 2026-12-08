@@ -446,10 +446,9 @@ function Invoke-Delete($entries, [string]$sel) {
 
 
 # ---------------- 供 GUI / 命令行调用的结构化子命令 ----------------
-# 用法：powershell -File refind-next.ps1 app-list | app-set <编号> [--reboot=0|1]
-#      | app-status | app-config-list | app-capture <别名> | app-delete <编号|all>
-#      | enable-disk-vars
 # 无参数时进入原交互菜单，行为完全不变。
+# 子命令：app-list / app-set <编号> [--reboot=1] / app-status
+#        app-config-list / app-capture <别名> / app-delete <编号|all> / enable-disk-vars
 
 function Get-EntriesOrReport {
     $st = Get-EspState
@@ -462,86 +461,107 @@ function Get-EntriesOrReport {
 }
 
 function Invoke-AppCommand([string]$cmd, [string[]]$rest) {
-    switch ($cmd.ToLower()) {
-        'app-list' {
-            $es = Get-EntriesOrReport
-            if ($null -eq $es) { return }
-            $items = @(Get-MenuEntries $es[0])
-            $nums = @(Normal-Numbers $items.Count)
-            for ($i = 0; $i -lt $items.Count; $i++) {
-                $mark = if ($items[$i].IsCurrent) { '1' } else { '0' }
-                Write-Output ("{0}`t{1}`t{2}`t{3}" -f $nums[$i], $items[$i].Label, $items[$i].Value, $mark)
-            }
+    $name = $cmd.ToLower()
+    if ($name -eq 'app-list') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        $items = @(Get-MenuEntries $es[0])
+        $nums = @(Normal-Numbers $items.Count)
+        $tab = [char]9
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            $mark = '0'
+            if ($items[$i].IsCurrent) { $mark = '1' }
+            $line = '' + $nums[$i] + $tab + $items[$i].Label + $tab + $items[$i].Value + $tab + $mark
+            Write-Output $line
         }
-        'app-set' {
-            $es = Get-EntriesOrReport
-            if ($null -eq $es) { return }
-            if ($rest.Count -lt 1 -or $rest[0] -notmatch '^\d+$') { Write-Output 'ERR:无效编号'; return }
-            $reboot = $false
-            foreach ($a in $rest) { if ($a -eq '--reboot=1') { $reboot = $true } }
-            $items = @(Get-MenuEntries $es[0])
-            $nums = @(Normal-Numbers $items.Count)
-            $v = [int]$rest[0]
-            $idx = $nums.IndexOf($v)
-            if ($idx -lt 0) { Write-Output 'ERR:编号不在列表'; return }
-            $target = $items[$idx].Value
-            Invoke-Set $es $target
-            Write-Output "[完成] 下次启动将进入：$target"
-            if ($reboot) {
-                Write-Output '>>> 5 秒后重启…'
-                & shutdown.exe /r /t 5 /c "NextBoot: 切换下次启动系统"
-            }
-        }
-        'app-status' {
-            $es = Get-EntriesOrReport
-            if ($null -eq $es) { return }
-            Show-Status $es
-        }
-        'app-config-list' {
-            $es = Get-EntriesOrReport
-            if ($null -eq $es) { return }
-            $cfg = Load-Targets $es[0]
-            $i = 0
-            foreach ($k in $cfg.Keys) {
-                $i++
-                Write-Output ("{0}`t{1}`t{2}" -f $i, $k, (($cfg[$k] -split "`0", 2)[0]).Trim()))
-            }
-        }
-        'app-capture' {
-            $es = Get-EntriesOrReport
-            if ($null -eq $es) { return }
-            $alias = if ($rest.Count -gt 0) { $rest[0] } else { '' }
-            $cur = Get-CurrentValue $es[0]
-            if (-not $cur) { Write-Output 'ERR:当前启动项为空，无法捕获'; return }
-            $confTitles = @(Get-MenuEntries $es[0] | Where-Object { $_.Source -eq 'list' } | ForEach-Object { $_.Value.ToLower() })
-            if ($cur.ToLower() -in $confTitles) {
-                Write-Output '[跳过] 当前启动项已在配置里，主菜单可直接选，无需捕获。'
-                return
-            }
-            Invoke-Capture $es $alias
-            Write-Output '[完成] 已捕获当前启动项。'
-        }
-        'app-delete' {
-            $es = Get-EntriesOrReport
-            if ($null -eq $es) { return }
-            $sel = if ($rest.Count -gt 0) { $rest[0] } else { '' }
-            if (-not $sel) { Write-Output 'ERR:缺少选择'; return }
-            $before = @(Load-Targets $es[0]).Count
-            Invoke-Delete $es $sel
-            $after = @(Load-Targets $es[0]).Count
-            if ($before -eq $after -and $sel -ne 'all') { Write-Output 'ERR:无效选择'; return }
-            Write-Output '[完成] 删除操作已执行。'
-        }
-        'enable-disk-vars' {
-            $es = Get-EntriesOrReport
-            if ($null -eq $es) { return }
-            foreach ($c in @(Enable-DiskVars $es[0])) { Write-Output "已修改 $c" }
-            Write-Output '[完成] 已启用磁盘变量存储。'
-        }
-        default {
-            Write-Output "ERR:未知子命令 $cmd"
-        }
+        return
     }
+    if ($name -eq 'app-set') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        if ($rest.Count -lt 1) { Write-Output 'ERR:无效编号'; return }
+        if ($rest[0] -notmatch '^\d+$') { Write-Output 'ERR:无效编号'; return }
+        $reboot = $false
+        foreach ($a in $rest) {
+            if ($a -eq '--reboot=1') { $reboot = $true }
+        }
+        $items = @(Get-MenuEntries $es[0])
+        $nums = @(Normal-Numbers $items.Count)
+        $v = [int]$rest[0]
+        $idx = $nums.IndexOf($v)
+        if ($idx -lt 0) { Write-Output 'ERR:编号不在列表'; return }
+        $target = $items[$idx].Value
+        Invoke-Set $es $target
+        $done = '[完成] 下次启动将进入：' + $target
+        Write-Output $done
+        if ($reboot) {
+            Write-Output '>>> 5 秒后重启…'
+            & shutdown.exe /r /t 5 /c "NextBoot: 切换下次启动系统"
+        }
+        return
+    }
+    if ($name -eq 'app-status') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        Show-Status $es
+        return
+    }
+    if ($name -eq 'app-config-list') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        $cfg = Load-Targets $es[0]
+        $tab = [char]9
+        $i = 0
+        foreach ($k in $cfg.Keys) {
+            $i++
+            $nul = [char]0
+            $val = (($cfg[$k] -split $nul, 2)[0]).Trim()
+            $line = '' + $i + $tab + $k + $tab + $val
+            Write-Output $line
+        }
+        return
+    }
+    if ($name -eq 'app-capture') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        $alias = ''
+        if ($rest.Count -gt 0) { $alias = $rest[0] }
+        $cur = Get-CurrentValue $es[0]
+        if (-not $cur) { Write-Output 'ERR:当前启动项为空，无法捕获'; return }
+        $confTitles = @(Get-MenuEntries $es[0] | Where-Object { $_.Source -eq 'list' } | ForEach-Object { $_.Value.ToLower() })
+        if ($cur.ToLower() -in $confTitles) {
+            Write-Output '[跳过] 当前启动项已在配置里，主菜单可直接选，无需捕获。'
+            return
+        }
+        Invoke-Capture $es $alias
+        Write-Output '[完成] 已捕获当前启动项。'
+        return
+    }
+    if ($name -eq 'app-delete') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        $sel = ''
+        if ($rest.Count -gt 0) { $sel = $rest[0] }
+        if (-not $sel) { Write-Output 'ERR:缺少选择'; return }
+        $before = @(Load-Targets $es[0]).Count
+        Invoke-Delete $es $sel
+        $after = @(Load-Targets $es[0]).Count
+        if ($before -eq $after -and $sel -ne 'all') { Write-Output 'ERR:无效选择'; return }
+        Write-Output '[完成] 删除操作已执行。'
+        return
+    }
+    if ($name -eq 'enable-disk-vars') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        foreach ($c in @(Enable-DiskVars $es[0])) {
+            $line = '已修改 ' + $c
+            Write-Output $line
+        }
+        Write-Output '[完成] 已启用磁盘变量存储。'
+        return
+    }
+    $err = 'ERR:未知子命令 ' + $cmd
+    Write-Output $err
 }
 
 # 只有第一个参数是已知子命令时才走 API 模式，避免影响原交互菜单
