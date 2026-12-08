@@ -1,6 +1,10 @@
 # refind-nextboot
 
+[English](README_en.md) · 简体中文
+
 > 在 macOS / Windows / Linux 上，一键决定「下次开机进哪个系统」；不运行它时，rEFInd 仍按“默认进入上次系统”的习惯工作。
+
+[下载 Release 打包文件](https://github.com/toseeu/refind-nextboot/releases)
 
 平台：**macOS** · **Windows** · **Linux**　|　许可证：Apache-2.0
 
