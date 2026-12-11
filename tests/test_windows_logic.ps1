@@ -32,6 +32,17 @@ try {
 }
 
 # ---- 断言 ----
+# 裸读物理磁盘默认 mock：不让测试环境真的编译 P/Invoke 或读盘。
+# 默认返回 $false/空，保持既有“降级空串”断言；第 10 节会覆盖成构造字节。
+$script:MockRawEnabled = $false
+$script:MockRawSectors = @{}
+function Ensure-RawDiskApi { return $script:MockRawEnabled }
+function Invoke-RawDiskRead([string]$device, [long]$offset, [uint32]$count) {
+    $key = "$device|$offset|$count"
+    if ($script:MockRawSectors.ContainsKey($key)) { $v = $script:MockRawSectors[$key]; return ,$v }
+    return $null
+}
+
 $script:P = 0
 $script:F = 0
 function Check([string]$name, $got, $want) {
@@ -235,6 +246,80 @@ Check 'GUI异步读stdout' $gui.Contains('proc.BeginOutputReadLine()') $true
 Check 'GUI异步读stderr' $gui.Contains('proc.BeginErrorReadLine()') $true
 # 执行期间禁用按钮防重入
 Check 'GUI执行时禁用按钮' $gui.Contains('SetBusy(true, busyText)') $true
+
+Write-Host '=== 10. 裸读物理盘拿卷标（跨盘 ESP：Windows 卷管理看不到的分区）==='
+# 真机场景：OpenCore 的 volume=F10D2B32（macOS 盘 ESP），Windows 下 Get-Partition
+# 找不到它 → 常规四级回退全落空。兜底改为裸读 GPT + FAT BPB，与 rEFInd 同源。
+Check 'GUID→GPT字节序' ([BitConverter]::ToString((Convert-GuidToGptBytes $guid))) '32-2B-0D-F1-C1-A0-8B-4F-BE-08-6A-90-F3-BA-07-3A'
+Check '字节比较相同' (Test-BytesEqual (Convert-GuidToGptBytes $guid) (Convert-GuidToGptBytes $guid)) $true
+$otherGuid = 'D7B56795-EB17-4536-AE09-AD98DA8E3C26'
+Check '字节比较不同' (Test-BytesEqual (Convert-GuidToGptBytes $guid) (Convert-GuidToGptBytes $otherGuid)) $false
+
+# 构造 GPT 头：签名 EFI PART，分区表起始 LBA=2，条目数=128，条目大小=128
+$gptHdr = New-Object byte[] 512
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('EFI PART'), 0, $gptHdr, 0, 8)
+[Array]::Copy([BitConverter]::GetBytes([uint64]2), 0, $gptHdr, 0x48, 8)
+[Array]::Copy([BitConverter]::GetBytes([uint32]128), 0, $gptHdr, 0x50, 4)
+[Array]::Copy([BitConverter]::GetBytes([uint32]128), 0, $gptHdr, 0x54, 4)
+$gptHdr92 = New-Object byte[] 92
+[Array]::Copy($gptHdr, 0, $gptHdr92, 0, 92)
+
+# 构造分区表：条目0 = 目标 GUID，类型=ESP，起始 LBA=2048
+$gptTable = New-Object byte[] (128 * 128)
+[Array]::Copy((Convert-GuidToGptBytes 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'), 0, $gptTable, 0, 16)
+[Array]::Copy((Convert-GuidToGptBytes $guid), 0, $gptTable, 0x10, 16)
+[Array]::Copy([BitConverter]::GetBytes([uint64]2048), 0, $gptTable, 0x20, 8)
+
+# 构造 FAT32 BPB：卷标 EFI，签名 FAT32
+$bpb = New-Object byte[] 512
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('EFI        '), 0, $bpb, 0x2B, 11)
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('FAT32   '), 0, $bpb, 0x52, 8)
+
+Check 'BPB卷标解析=EFI' (Get-FatLabelFromBpb $bpb) 'EFI'
+$bpbNoLabel = New-Object byte[] 512
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('NO NAME    '), 0, $bpbNoLabel, 0x2B, 11)
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('FAT16   '), 0, $bpbNoLabel, 0x36, 8)
+Check 'BPB无卷标→空串' (Get-FatLabelFromBpb $bpbNoLabel) ''
+$bpbNotFat = New-Object byte[] 512
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('EFI        '), 0, $bpbNotFat, 0x2B, 11)
+Check 'BPB非FAT签名→空串' (Get-FatLabelFromBpb $bpbNotFat) ''
+
+# 装载构造扇区到 mock：PhysicalDrive0 的 GPT 头 / 分区表 / BPB
+$script:MockRawSectors = @{
+    '\\.\PhysicalDrive0|512|92'      = $gptHdr92
+    '\\.\PhysicalDrive0|1024|16384'  = $gptTable
+    '\\.\PhysicalDrive0|1048576|512' = $bpb
+}
+$script:MockRawEnabled = $true
+$script:VolLabelCache = @{}
+$script:MockPart = $null
+$script:MockVol = $null
+$script:MockAllVols = $null
+Check '裸读命中卷标EFI' (Resolve-VolumeLabel $guid) 'EFI'
+
+# 卷标为空但类型是 ESP → 回退 EFI System Partition
+$bpbEspEmpty = New-Object byte[] 512
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('NO NAME    '), 0, $bpbEspEmpty, 0x2B, 11)
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('FAT32   '), 0, $bpbEspEmpty, 0x52, 8)
+$script:MockRawSectors['\\.\PhysicalDrive0|1048576|512'] = $bpbEspEmpty
+$script:VolLabelCache = @{}
+Check '裸读无卷标ESP→EFI System Partition' (Resolve-VolumeLabel $guid) 'EFI System Partition'
+
+# 非 ESP 类型、无卷标 → 空串
+$gptTableNonEsp = New-Object byte[] (128 * 128)
+[Array]::Copy((Convert-GuidToGptBytes '11111111-1111-1111-1111-111111111111'), 0, $gptTableNonEsp, 0, 16)
+[Array]::Copy((Convert-GuidToGptBytes $guid), 0, $gptTableNonEsp, 0x10, 16)
+[Array]::Copy([BitConverter]::GetBytes([uint64]2048), 0, $gptTableNonEsp, 0x20, 8)
+$script:MockRawSectors['\\.\PhysicalDrive0|1024|16384'] = $gptTableNonEsp
+$script:MockRawSectors['\\.\PhysicalDrive0|1048576|512'] = $bpbEspEmpty
+$script:VolLabelCache = @{}
+Check '裸读无卷标非ESP→空串' (Resolve-VolumeLabel $guid) ''
+
+# 完全找不到分区 → 空串（脱机盘/裸读失败也不凭空猜卷名）
+$script:MockRawSectors = @{}
+$script:VolLabelCache = @{}
+Check '裸读无分区→空串' (Resolve-VolumeLabel $guid) ''
+$script:MockRawEnabled = $false
 
 Write-Host ''
 Write-Host ("=== 结果: {0} PASS, {1} FAIL ===" -f $script:P, $script:F)
