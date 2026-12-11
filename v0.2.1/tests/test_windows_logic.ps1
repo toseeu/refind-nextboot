@@ -1,0 +1,188 @@
+﻿<#
+Windows 脚本 v0.2.0 定稿规则逻辑测试：注入、匹配、卷名、候选、标记、对齐。
+
+不依赖真实 Windows 环境：
+  - 读取仓库根目录 windows/refind-next.ps1，截掉主流程入口，只加载函数定义；
+  - 用同名函数覆盖 Get-ConfigLines / Load-Targets / Get-CurrentValue /
+    Get-Partition / Get-Volume 等系统依赖，纯逻辑验证。
+
+在 windows-latest 的 Windows PowerShell 5.1 下运行：
+    powershell -NoProfile -ExecutionPolicy Bypass -File tests\test_windows_logic.ps1
+#>
+$ErrorActionPreference = 'Stop'
+
+# ---- 定位被测脚本（根目录当前源码，不是归档副本）----
+$srcPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'windows\refind-next.ps1'
+if (-not (Test-Path -LiteralPath $srcPath -PathType Leaf)) { throw "找不到被测脚本: $srcPath" }
+$text = Get-Content -LiteralPath $srcPath -Raw -Encoding UTF8
+
+# 截掉主流程（从已知子命令入口注释开始），只保留函数与变量定义
+$marker = '# 只有第一个参数是已知子命令时才走 API 模式'
+$cut = $text.IndexOf($marker)
+if ($cut -lt 0) { throw '找不到主流程入口标记，无法隔离函数定义' }
+$libText = $text.Substring(0, $cut)
+
+# 写到临时文件再 dot-source：Windows PowerShell 5.1 需要 BOM 才能正确解析中文
+$tmp = Join-Path ([System.IO.Path]::GetTempPath()) ("nbt-lib-$PID.ps1")
+[System.IO.File]::WriteAllText($tmp, $libText, (New-Object System.Text.UTF8Encoding -ArgumentList $true))
+try {
+    . $tmp
+} finally {
+    Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+}
+
+# ---- 断言 ----
+$script:P = 0
+$script:F = 0
+function Check([string]$name, $got, $want) {
+    if ("$got" -ceq "$want") { $script:P++ }
+    else {
+        $script:F++
+        Write-Host "FAIL $name : got=[$got] want=[$want]"
+    }
+}
+
+$auto = 'Boot EFI\OC\OpenCore.efi from EFI System Partition'
+$cfgFull = 'Boot opencore from EFI'
+$guid = 'F10D2B32-A0C1-4F8B-BE08-6A90F3BA073A'
+
+Write-Host '=== 0. 惰性 Add-Type（GUI 卡顿修复的结构性断言）==='
+# Add-Type 必须只在 Ensure-EfiVarApi 函数体内，顶层不再无条件编译 C#；
+# 否则 GUI 每次新起 powershell（含 app-list）都要重编译，拖慢界面。
+$fnAt = $text.IndexOf('function Ensure-EfiVarApi')
+$addAt = $text.IndexOf('Add-Type -TypeDefinition')
+Check 'Ensure-EfiVarApi 函数存在' ($fnAt -ge 0) $true
+Check 'Add-Type 在函数之后(非顶层)' (($fnAt -ge 0) -and ($addAt -gt $fnAt)) $true
+Check '驱动变量EfiVarApiReady存在' $text.Contains('$script:EfiVarApiReady') $true
+
+Write-Host '=== 1. Test-Guid GUID 识别 ==='
+Check 'GUID识别' (Test-Guid $guid) $true
+Check '带花括号GUID' (Test-Guid "{$guid}") $true
+Check '卷名非GUID' (Test-Guid 'EFI') $false
+Check '空串非GUID' (Test-Guid '') $false
+
+Write-Host '=== 2. Test-SubMatch 单向子串 ==='
+Check '完整标题命中自身' (Test-SubMatch $cfgFull $cfgFull) $true
+Check '自动项不命中配置opencore' (Test-SubMatch $auto $cfgFull) $false
+Check '短标题WIN命中完整' (Test-SubMatch 'WIN' 'Boot WIN from EFI') $true
+Check 'Boot前缀不命中自动项' (Test-SubMatch 'Boot opencore' $auto) $false
+Check 'Boot前缀命中无volume项' (Test-SubMatch 'Boot opencore' $cfgFull) $true
+Check '空cur不命中' (Test-SubMatch '' $cfgFull) $false
+
+Write-Host '=== 3. New-InjectedTitle 注入 ==='
+Check '有volume' (New-InjectedTitle 'opencore' 'EFI') 'Boot opencore from EFI'
+Check '无volume' (New-InjectedTitle 'opencore' '') 'Boot opencore'
+
+Write-Host '=== 4. Resolve-VolumeLabel 四级回退 ==='
+# mock 掉反查分区的系统命令
+function Get-Partition {
+    [CmdletBinding()]
+    param()
+    if ($null -ne $script:MockPart) { return @($script:MockPart) }
+    return @()
+}
+function Get-Volume {
+    [CmdletBinding()]
+    param($Partition)
+    if ($null -ne $script:MockVol) { return $script:MockVol }
+    return $null
+}
+Check '非GUID直读卷名' (Resolve-VolumeLabel 'Windows') 'Windows'
+
+$script:MockPart = [pscustomobject]@{ Guid = [guid]$guid; GptType = '{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}' }
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = 'MyESP'; FileSystem = 'FAT32' }
+$script:VolLabelCache = @{}
+Check '卷标优先于GPT类型' (Resolve-VolumeLabel $guid) 'MyESP'
+
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = ''; FileSystem = 'FAT32' }
+$script:VolLabelCache = @{}
+Check '空卷标→EFI System Partition' (Resolve-VolumeLabel $guid) 'EFI System Partition'
+
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = 'NO NAME'; FileSystem = 'FAT32' }
+$script:VolLabelCache = @{}
+Check 'NO NAME→EFI System Partition' (Resolve-VolumeLabel $guid) 'EFI System Partition'
+
+$script:MockPart = [pscustomobject]@{ Guid = [guid]$guid; GptType = '{11111111-1111-1111-1111-111111111111}' }
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = ''; FileSystem = 'NTFS' }
+$script:VolLabelCache = @{}
+Check '通用分区名→文件系统volume' (Resolve-VolumeLabel $guid) 'NTFS volume'
+
+$script:MockPart = $null
+$script:VolLabelCache = @{}
+Check '找不到分区→降级空串' (Resolve-VolumeLabel $guid) ''
+
+Write-Host '=== 5. Get-MenuEntries 候选与注入升级 ==='
+# mock 配置源、别名记录、当前值
+$script:MockConfLines = @(
+    [pscustomobject]@{ File = 'refind.conf'; Line = 'menuentry "WIN" {' },
+    [pscustomobject]@{ File = 'refind.conf'; Line = '    volume "Windows"' },
+    [pscustomobject]@{ File = 'refind.conf'; Line = '}' },
+    [pscustomobject]@{ File = 'refind.conf'; Line = 'menuentry "opencore" {' },
+    [pscustomobject]@{ File = 'refind.conf'; Line = '    volume F10D2B32-A0C1-4F8B-BE08-6A90F3BA073A' },
+    [pscustomobject]@{ File = 'refind.conf'; Line = '}' }
+)
+function Get-ConfigLines($entry) { return $script:MockConfLines }
+$script:MockTargets = @{ 'opencoretest' = $auto }
+function Load-Targets($entry) { return $script:MockTargets }
+$script:MockCurrent = ''
+function Get-CurrentValue($entry) { return $script:MockCurrent }
+# GUID 反查仍走上面的 mock，令其解析成 EFI System Partition
+$script:MockPart = [pscustomobject]@{ Guid = [guid]$guid; GptType = '{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}' }
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = ''; FileSystem = 'FAT32' }
+$script:VolLabelCache = @{}
+
+$entry = [pscustomobject]@{ Dirs = @('X:\EFI\refind') }
+$items = @(Get-MenuEntries $entry)
+Check '候选3项' $items.Count 3
+Check 'WIN注入完整标题' $items[0].Value 'Boot WIN from Windows'
+Check 'opencore GUID反查标题' $items[1].Value 'Boot opencore from EFI System Partition'
+Check '配置source=list' $items[0].Source 'list'
+Check '自定义label只留别名' $items[2].Label 'opencoretest'
+Check '自定义value完整' $items[2].Value $auto
+Check '自定义source=custom' $items[2].Source 'custom'
+
+Write-Host '=== 6. 当前项标记：首次命中即停 / 未录入不进候选 ==='
+$script:MockCurrent = 'Boot WIN from Windows'
+$items2 = @(Get-MenuEntries $entry)
+Check '当前WIN标记' $items2[0].IsCurrent $true
+Check 'opencore不标记' $items2[1].IsCurrent $false
+Check '自定义项不标记' $items2[2].IsCurrent $false
+
+$script:MockConfLines = @([pscustomobject]@{ File = 'r'; Line = 'menuentry "WIN" {}' })
+$script:MockTargets = @{}
+$script:MockCurrent = $auto
+$items3 = @(Get-MenuEntries $entry)
+Check '未录入当前项不进候选' $items3.Count 1
+Check '未录入当前项无标记' $items3[0].IsCurrent $false
+
+Write-Host '=== 7. Normal-Numbers 跳过10的倍数 ==='
+$nums = @(Normal-Numbers 12)
+Check '数量12' $nums.Count 12
+Check '无10倍数' (@($nums | Where-Object { $_ % 10 -eq 0 }).Count) 0
+Check '第10个是11' $nums[9] 11
+
+Write-Host '=== 8. app-list 显示：label带标记在最右、value完整 ==='
+function Clear-StaleMounts { }
+function Remove-CurrentEspState { }
+function Get-EntriesOrReport { return @([pscustomobject]@{ Dirs = @('X:\EFI\refind') }) }
+$script:MockConfLines = @(
+    [pscustomobject]@{ File = 'r'; Line = 'menuentry "WIN" {}' },
+    [pscustomobject]@{ File = 'r'; Line = 'menuentry "opencore" {}' }
+)
+$script:MockTargets = @{ 'opencoretest' = $auto }
+$script:MockCurrent = $auto
+$script:UnmountFailures = 0
+$out = @(Invoke-AppCommand 'app-list')
+Check 'app-list共3行' $out.Count 3
+$cols = ([string]$out[2]) -split "`t"
+Check '自定义当前项显示名带标记' $cols[1] ('opencoretest' + '  ← 当前')
+Check '自定义当前项标记列=1' $cols[3] '1'
+Check '自定义项value完整' $cols[2] $auto
+$cols0 = ([string]$out[0]) -split "`t"
+Check '非当前显示名干净' $cols0[1] 'WIN'
+Check '非当前标记列=0' $cols0[3] '0'
+
+Write-Host ''
+Write-Host ("=== 结果: {0} PASS, {1} FAIL ===" -f $script:P, $script:F)
+if ($script:F -gt 0) { exit 1 }
+exit 0

@@ -1,0 +1,24 @@
+#!/bin/bash
+# NextBoot.app 入口。
+# 1) 普通权限先弹主菜单（不读 EFI 文件，无需密码），用户选「设置下次启动」或「更多设置」。
+# 2) 用户确认后才提权：读 EFI 上的配置和 PreviousBoot 需要挂载 ESP，普通用户做不到，
+#    所以密码没法推迟到写入那一刻，但已经推迟到「点了具体功能之后」。
+export TMPDIR="$(getconf DARWIN_USER_TEMP_DIR)"
+unset DIRHELPER_USER_DIR_SUFFIX
+HERE="$(cd "$(dirname "$0")" && pwd)"
+RES="$HERE/../Resources"
+MENU="$RES/main-menu.scpt"
+SCPT="$RES/workflow.scpt"
+
+# 主菜单；用户点“取消”则直接退出，全程不会弹密码框
+CHOICE=$(/usr/bin/osascript "$MENU" 2>/dev/null) || exit 0
+case "$CHOICE" in
+  "设置下次启动") MODE=boot ;;
+  "更多设置")     MODE=more ;;
+  *)              exit 0 ;;
+esac
+
+# 一次提权，在 root 上下文跑原生对话框工作流（密码框只弹一次）
+# 把 RES 目录作为第 2 个参数传进去，workflow.scpt 用它定位 py 脚本，
+# 避免写死安装路径（App 放 /Applications 或 ~/Applications 都能用）。
+exec /usr/bin/osascript -e "do shell script \"/usr/bin/osascript \" & quoted form of \"$SCPT\" & \" $MODE \" & quoted form of \"$RES\" & \" 2>&1\" with administrator privileges"

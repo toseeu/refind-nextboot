@@ -1,0 +1,234 @@
+﻿NextBoot for Windows —— 分离版使用说明（bat + ps1）
+======================================================
+
+【文件】
+  refind-next.bat       —— 双击运行，只负责申请管理员权限 + 启动 ps1
+  refind-next.ps1       —— 全部逻辑（UTF-8 带 BOM，PowerShell 5.1 必需；
+                             同时提供 app-* 结构化子命令供 GUI 版调用）
+  NextBoot-GUI.exe      —— 原生窗口版，鼠标操作（见下方 GUI 版章节）
+  NextBoot.exe          —— 单文件控制台版，键盘菜单（见下方单文件 exe 版章节）
+  NextBoot-source.ps1   —— exe 内嵌 ps1 的维护副本，日常不用管。
+  分离版两个文件放同一个文件夹即可。HTA 与一体式 bat 均已弃用，仓库中不再提供。
+
+【怎么用】
+  1. 把上面两个文件复制到桌面或任意文件夹（保持同目录）。
+  2. 双击 refind-next.bat → UAC 管理员确认 → 点“是”。
+  3. 菜单只列出配置里的 menuentry 和已捕获的自定义项（自动隐藏 disabled 示例项）；
+     未录入的自动扫描系统不会塞进候选列表。当前启动项只在行尾标 “← 当前”，
+     自定义项只显示你取的名字，不加任何特殊标记。
+  4. 输入编号 → 只改下一次启动，设置完回到菜单，不重启。
+     输入编号×10 → 设置并立即重启（例如 1 → 10，11 → 110）。
+  5. 输入 m 进入“更多设置”：
+       1) 把当前启动项捕获成自定义项（可命名；配置里已有的会提示无需捕获）
+       2) 查看当前状态（当前启动项、use_nvram、记录文件位置）
+       3) 查看自定义记录
+       4) 删除自定义记录（输入编号，或 all 清空）
+       5) 启用磁盘变量存储（把 use_nvram 改成 false）
+  6. 输入 0 退出。
+
+【原理 / 为什么只改下一次】
+  改的是 EFI 分区上 EFI\refind\vars\PreviousBoot（UTF-16LE + NUL 结尾）。
+  目标系统启动后 rEFInd 会把真实启动项写回去，所以不运行工具时，
+  仍然保持“默认进入上次启动的系统”的习惯。
+
+【EFI 分区盘符：只在需要时挂载，用完立刻卸载】
+  Windows 下给 ESP 临时分配的盘符是持久的，重启后依然存在，所以本工具按以下规则管理：
+  1. 扫描时逐个临时挂载 EFI 分区；发现不是 rEFInd 所在的分区，立即卸载，
+     不会让其它磁盘一直挂着盘符。只有含 EFI\refind 的分区在操作期间保留挂载。
+  2. 每一个操作结束时都会卸载自己创建的盘符（app-list / app-set / app-status
+     等子命令、以及交互菜单），成功、报错、提前退出都走兜底清理。
+  3. 选择“设置并重启”（交互菜单编号×10，或 GUI 的“设置并立即重启”）时，
+     在调用 shutdown 之前额外显式卸载一次；GUI 退出时还会再调用 app-cleanup。
+     如果卸载失败（例如盘符被其它程序占用），会取消重启并报错，绝不带着残留盘符重启。
+  4. 只卸载本工具自己创建并登记过的盘符（登记在
+     %LOCALAPPDATA%\refind-nextboot\mount-state.json），不碰用户手动挂载的盘符。
+  5. 若上次异常退出遗留盘符，下次运行工具时会自动清理；也可手动执行：
+       powershell -NoProfile -ExecutionPolicy Bypass -File refind-next.ps1 app-cleanup
+
+【bat 找不到 ps1 时】
+  默认在同目录找 refind-next.ps1。也可以设置环境变量 REFIND_NEXT_PS1
+  指向任意位置的 ps1（像 macOS 的 REFIND_NEXT_PY 一样），bat 会优先用它。
+
+【为什么不用之前的一体式 bat】
+  一体式把整段 PowerShell 塞进 cmd 的 -Command 单行字符串，里面有
+  & ; $ ' 等字符，cmd → PowerShell 两层解析，任一处引号/代码页偏差
+  都会让 PowerShell 收到损坏命令而静默失败，窗口一闪而过。
+  分离版用 -File 直接调用 ps1，没有引号嵌套，稳定得多。
+
+【常见问题】
+  - 双击一闪而过：先确认两个文件在同一目录；仍不行就右键“以管理员身份运行”。
+  - 中文乱码：ps1 必须保存为 UTF-8 带 BOM（本文件已是）。
+  - 找不到 rEFInd：确认是 GPT 盘且 EFI 分区里有 EFI\refind\refind.conf。
+  - 回读验证失败：EFI 分区可能只读或被安全软件拦截。
+  - 想恢复默认习惯：不用改任何东西，本工具只写一次 PreviousBoot。
+
+【与旧文件的关系】
+  一体式 NextBoot.bat 与 refind-next-gui.hta 均已移除。
+  NextBoot-source.ps1 是维护用源码副本，日常不用管。
+
+
+
+======================================================
+GUI 版（NextBoot-GUI.exe）—— 鼠标操作，推荐普通用户
+======================================================
+
+【文件】
+  NextBoot-GUI.exe —— 原生 Windows 窗口，双击即可，全程鼠标点选。
+
+【怎么用】
+  1. 把 NextBoot-GUI.exe 复制到桌面或任意文件夹。
+  2. 双击 → UAC 管理员确认 → 点“是” → 弹出原生窗口。
+  3. 窗口列出 rEFInd 配置里的启动项，当前启动项自动高亮（自动隐藏 disabled 示例项）。
+  4. 选中一项后点按钮：
+       - 仅设置下次启动：只改下一次，不重启。
+       - 设置并立即重启：会再弹一次确认框，然后写入并重启。
+       - 刷新列表：配置改过之后重新读取。
+  5. 其它按钮：捕获当前启动项、删除自定义记录、查看状态、退出。
+
+【原理】
+  GUI 是一个 C# WinForms 窗体，内嵌了带 app-* 子命令的 refind-next.ps1。
+  窗口启动时调 ps1 的 app-list 拿结构化启动项列表（制表符分隔），
+  点按钮时调 app-set / app-capture / app-delete 等子命令。
+  所有 EFI 读写逻辑仍然只在 ps1 这一份代码里，和分离版、单文件 exe 版共用。
+  提权方式和 NextBoot.exe 相同：C# 检测管理员权限，不足时以 runas 重启自己
+  弹一次 UAC（新旧两个 exe 行为一致）。
+
+【重要：真机验证状态】
+  本 GUI exe 在构建环境里通过了编译、结构检查、列表解析单元测试，
+  以及模拟磁盘上的挂载/卸载生命周期测试（含重启前卸载调用顺序）。
+  构建环境没有 Windows 桌面与 PowerShell 引擎，窗口的实际显示效果、
+  按钮点击行为尚未在真机验证。首次使用建议在非关键场景先试“仅设置下次启动”，
+  确认正常后再用“设置并立即重启”。
+
+  v0.2.1 修复了两处影响使用体验的问题：
+  1. 点按钮后界面卡住：旧版 GUI 读取 PowerShell 输出时先读完 stdout 再读 stderr，
+     ps1 里的提示信息（Write-Host）走 stderr，一旦写满管道缓冲区就会互等死锁。
+     v0.2.1 改为用后台线程并行读取两个输出流，消除了这个死锁。
+  2. 启动/刷新偏慢：ps1 顶层原本无条件编译一段 C#（EFI 变量 API），而每次
+     点按钮都会新起一个 PowerShell 进程、重编译一次。v0.2.1 改为惰性编译，
+     只在真正读写 NVRAM 时才编译，app-list 等纯磁盘操作不再承担这段开销。
+  3. exe 图标：v0.2.0 的两个 exe 编译时漏了图标参数，v0.2.1 已用
+      /win32icon 把 assets/app.ico 的 6 个尺寸正式封装进两个 exe。
+
+【exe 是怎么造出来的】
+  源码在 exe-src/NextBootGui.cs（GUI）与 exe-src/NextBoot.cs（命令行版），
+  图标用 assets/app.ico，两个 exe 都必须带 /win32icon 参数，否则资源管理器里
+  显示的是默认图标。编译时需 .NET Framework 4.0 参考程序集
+  （含 System.Windows.Forms.dll / System.Drawing.dll），
+  可从 NuGet 包 Microsoft.NETFramework.ReferenceAssemblies.net40 获取：
+    csc /target:winexe /optimize+ /platform:anycpu /win32icon:app.ico \
+      /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.dll \
+      /resource:NextBoot-source.ps1,NextBootGui.refind-next.ps1 \
+      /out:NextBoot-GUI.exe NextBootGui.cs
+  说明：exe 内已用 C# 的 IsAdmin + runas 自行提权，不依赖嵌入式 manifest，
+  因此构建环境里 /win32manifest 未能嵌入不影响提权行为。
+
+======================================================
+单文件 exe 版（推荐）
+======================================================
+
+【文件】
+  NextBoot.exe —— 真正的单文件，双击即可。不需要 bat / ps1 / HTA / Python。
+
+【怎么用】
+  1. 把 NextBoot.exe 复制到桌面或任意文件夹。
+  2. 双击 → UAC 管理员确认 → 点“是”。
+  3. 之后的操作和上面分离版完全一样（菜单、编号×10、更多设置等）。
+
+【原理】
+  exe 是一个 C# 启动器，内嵌了 refind-next.ps1 作为资源，并带 UAC manifest
+  （双击就要求管理员权限，不依赖 bat 提权）。运行时把 ps1 释放到临时目录
+  （UTF-8 BOM），用 powershell.exe -File 执行，结束后删除临时文件。
+
+【exe 是怎么造出来的】
+  源码在 exe-src/（NextBoot.cs + NextBoot.manifest）。
+  可用 CrossOver/Wine 里 .NET Framework 4.0 的 csc.exe 编译（也可用真 Windows）：
+    CX_BOTTLE="<你的 bottle 名>" wine C:\windows\Microsoft.NET\Framework\v4.0.30319\csc.exe \
+      /nologo /target:exe /optimize+ /win32icon:app.ico /win32manifest:NextBoot.manifest \
+      /resource:refind-next.ps1,NextBoot.refind-next.ps1 /out:NextBoot.exe NextBoot.cs
+  图标源是 assets/refind-edit-boot-wrench-icon.svg。
+
+【三种形态怎么选】
+  - 普通用户 / 只想鼠标点选 → NextBoot-GUI.exe（原生窗口）
+  - 喜欢键盘菜单 / 单文件控制台 → NextBoot.exe
+  - 极客 / 想改逻辑不用重新编译 → refind-next.bat + refind-next.ps1
+  三者共用同一份 ps1 逻辑，功能一致，只是交互方式不同。
+
+
+======================================================
+21:20 修复：include 读取逻辑
+======================================================
+- 问题：Windows 版菜单为空/只剩当前项，原因是 MyCONF.conf 的启动项没被读出
+  （refind.conf 本身没有 menuentry，全靠 include MyCONF.conf 加载）。
+- 修复：Get-ConfigLines 改用显式栈 + 局部集合 + [regex]::Match 展开 include，
+  避开 PowerShell 的 $Matches 递归污染 / $script: 作用域 / 引号解析等坑。
+- NextBoot.exe 已用修复后的 ps1 重新编译。分离版 refind-next.ps1 同步修复。
+- 附 diag.bat + diag.ps1：双击 diagnostics\diag.bat 会把配置读取的中间结果写到
+  diagnostics\diag-output.txt（会自动到上级目录找 refind-next.ps1），方便排查。日常使用不需要它。
+
+
+======================================================
+22:34 目录整理
+======================================================
+- diagnostics/  ：诊断脚本（diag.bat + diag.ps1），日常用不到。diag.ps1 会先在本目录、
+  找不到再到上级目录找 refind-next.ps1，所以整个文件夹可一起拷贝。
+- assets/       ：图标资产（源 SVG、各尺寸 PNG、app.icns、app.ico）。
+  build-icons.sh 可从 SVG 一键重建全套并同步到 macOS App；svg2png.swift 是其渲染器源码。
+
+
+======================================================
+22:38 修复：disabled 示例项误判
+======================================================
+- 问题：默认 refind.conf / MyCONF.conf 里的 disabled 示例项（如带 submenuentry
+  的 "Arch Linux"）会被误显示进去。原因是旧逻辑遇到第一个 } 就结束块，
+  被 submenuentry 的内层 } 提前关闭，写在最后的 disabled 漏判。
+- 修复：py 与 ps1 的 menuentry 解析改用大括号深度计数（Get-BraceDelta / _brace_delta），
+  只有主块级(depth==1)的 disabled 才禁用整个项；submenuentry 内的 disabled 只影响子项。
+- NextBoot.exe 已用新 ps1 重编，分离版 refind-next.ps1 与 App 内 py 副本同步。
+
+
+======================================================
+22:43 项目目录结构（最终）
+======================================================
+refind-nextboot/
+├── assets/        通用图标资源（SVG、各尺寸 PNG、app.icns、app.ico、重建脚本）
+├── macos/         refind-next.py + refind-next-mac.command
+│                  （装好的 App 在 ~/Applications/NextBoot.app，自包含）
+├── linux/         refind-next.py + 自提权脚本 + 桌面项安装器 + 使用说明
+└── windows/
+    ├── NextBoot.exe              单文件版（推荐）
+    ├── refind-next.bat + .ps1    分离版
+    ├── NextBoot-source.ps1       exe 内嵌 ps1 的维护副本
+    ├── Windows使用说明.txt       本文件
+    ├── exe-src/                  C# 启动器源码 + UAC manifest
+    └── diagnostics/              诊断脚本（diag.bat + diag.ps1）
+
+
+======================================================
+22:50 清理：移除 refind-vars 冗余双写
+======================================================
+- 早期脚本为保险，同时写 EFI/refind/vars/PreviousBoot 与 ESP 根目录 refind-vars/PreviousBoot。
+  官方机制下 rEFInd 优先读 EFI/refind/vars/，根目录副本是冗余的。
+- py / ps1 已去掉根目录 refind-vars 的读写；exe 重编，App 内 py 副本同步。
+- ESP 根目录的 refind-vars/ 目录已删除（只含冗余 PreviousBoot）。真正的变量文件未动。
+
+
+======================================================
+23:00 自定义记录文件名重命名
+======================================================
+- 存放"短名→完整启动项标题"映射的 JSON 从 nextboot-targets.json 改名为
+  refind-nextboot-aliases.json（refind 表明依附对象 / nextboot 产品名 / aliases 精确对应内容）。
+- py / ps1 / 说明 / App 内 py 副本 / 一体式 bat 全部同步；exe 重编（内嵌新名确认）。
+- 该文件按需创建：无捕获记录时不存在，删空记录时自动删除。若 ESP 的 EFI/refind/ 下
+  残留旧的 nextboot-targets.json，可手动删除（工具不会再读它）。
+
+
+======================================================
+23:02 自定义记录 JSON 加入来源说明
+======================================================
+- refind-nextboot-aliases.json 创建后首行带 "_note" 说明键：
+  "此文件由 NextBoot 工具自动生成：记录 rEFInd 自定义别名到启动项标题的映射。
+   删除不影响 rEFInd 启动，但会丢失这些别名记录。"
+- 因 JSON 不支持真正的注释行，用 _note 键承载说明；读写时自动剥离，
+  不会被当成别名显示或参与操作。记录删空时文件照常删除。
+- py / ps1 / 一体式 bat / App 内 py 副本全部同步；exe 重编（内嵌说明确认）。

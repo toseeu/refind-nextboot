@@ -182,6 +182,30 @@ $cols0 = ([string]$out[0]) -split "`t"
 Check '非当前显示名干净' $cols0[1] 'WIN'
 Check '非当前标记列=0' $cols0[3] '0'
 
+Write-Host '=== 9. GUI 异步化（UI 线程不阻塞的结构性断言）==='
+# GUI 卡顿根因：按钮回调同步调用 RunPs1 + WaitForExit 冻结 UI 消息循环。
+# 修复后 ps1 只允许在 BackgroundWorker 的 DoWork 里执行，按钮回调不直接调。
+$guiPath = Join-Path (Split-Path -Parent $PSScriptRoot) 'windows\exe-src\NextBootGui.cs'
+if (-not (Test-Path -LiteralPath $guiPath -PathType Leaf)) { throw "找不到 GUI 源码: $guiPath" }
+$gui = Get-Content -LiteralPath $guiPath -Raw -Encoding UTF8
+Check 'GUI用BackgroundWorker' $gui.Contains('BackgroundWorker') $true
+Check 'GUI注册DoWork' $gui.Contains('worker.DoWork += Worker_DoWork') $true
+Check 'GUI注册Completed' $gui.Contains('worker.RunWorkerCompleted += Worker_Completed') $true
+Check 'GUI有StartPs入口' $gui.Contains('void StartPs(') $true
+Check 'GUI有DoWork处理器' $gui.Contains('void Worker_DoWork(') $true
+Check 'GUI有Completed处理器' $gui.Contains('void Worker_Completed(') $true
+# RunPs1 只允许出现一次调用点（在 Worker_DoWork 内），加上 finally 的 app-cleanup
+$runCalls = ([regex]::Matches($gui, 'Program\.RunPs1\(')).Count
+Check 'GUI仅一处RunPs1调用(DoWork)' $runCalls 1
+# WaitForExit 必须有超时，防止后台线程永久挂住
+Check 'GUI有WaitForExit超时' $gui.Contains('proc.WaitForExit(60000)') $true
+Check 'GUI无无参WaitForExit独占' $gui.Contains('proc.WaitForExit()') $true
+# 输出流必须异步排空，避免管道写满死锁
+Check 'GUI异步读stdout' $gui.Contains('proc.BeginOutputReadLine()') $true
+Check 'GUI异步读stderr' $gui.Contains('proc.BeginErrorReadLine()') $true
+# 执行期间禁用按钮防重入
+Check 'GUI执行时禁用按钮' $gui.Contains('SetBusy(true, busyText)') $true
+
 Write-Host ''
 Write-Host ("=== 结果: {0} PASS, {1} FAIL ===" -f $script:P, $script:F)
 if ($script:F -gt 0) { exit 1 }

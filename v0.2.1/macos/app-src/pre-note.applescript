@@ -1,0 +1,1 @@
+display dialog "NextBoot 需要输入管理员密码。" & return & return & "原因：需要挂载 EFI 系统分区，并把「下次启动的系统」写入其中。" & return & return & "输入密码后，下一步请选择要启动的系统。" buttons {"继续"} default button "继续" with title "NextBoot" with icon note
