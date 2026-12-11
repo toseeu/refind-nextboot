@@ -96,18 +96,32 @@ GUI 版（NextBoot-GUI.exe）—— 鼠标操作，推荐普通用户
 【重要：真机验证状态】
   本 GUI exe 在构建环境里通过了编译、结构检查、列表解析单元测试，
   以及模拟磁盘上的挂载/卸载生命周期测试（含重启前卸载调用顺序）。
-  但构建环境没有 Windows 桌面与 PowerShell 引擎，窗口的实际显示效果、
+  构建环境没有 Windows 桌面与 PowerShell 引擎，窗口的实际显示效果、
   按钮点击行为尚未在真机验证。首次使用建议在非关键场景先试“仅设置下次启动”，
   确认正常后再用“设置并立即重启”。
 
+  v0.2.1 修复了两处影响使用体验的问题：
+  1. 点按钮后界面卡住：旧版 GUI 读取 PowerShell 输出时先读完 stdout 再读 stderr，
+     ps1 里的提示信息（Write-Host）走 stderr，一旦写满管道缓冲区就会互等死锁。
+     v0.2.1 改为用后台线程并行读取两个输出流，消除了这个死锁。
+  2. 启动/刷新偏慢：ps1 顶层原本无条件编译一段 C#（EFI 变量 API），而每次
+     点按钮都会新起一个 PowerShell 进程、重编译一次。v0.2.1 改为惰性编译，
+     只在真正读写 NVRAM 时才编译，app-list 等纯磁盘操作不再承担这段开销。
+  3. exe 图标：v0.2.0 的两个 exe 编译时漏了图标参数，v0.2.1 已用
+      /win32icon 把 assets/app.ico 的 6 个尺寸正式封装进两个 exe。
+
 【exe 是怎么造出来的】
-  源码在 exe-src/NextBootGui.cs，manifest 复用 NextBoot.manifest，图标用 assets/app.ico。
-  编译时需 .NET Framework 4.0 参考程序集（含 System.Windows.Forms.dll / System.Drawing.dll），
+  源码在 exe-src/NextBootGui.cs（GUI）与 exe-src/NextBoot.cs（命令行版），
+  图标用 assets/app.ico，两个 exe 都必须带 /win32icon 参数，否则资源管理器里
+  显示的是默认图标。编译时需 .NET Framework 4.0 参考程序集
+  （含 System.Windows.Forms.dll / System.Drawing.dll），
   可从 NuGet 包 Microsoft.NETFramework.ReferenceAssemblies.net40 获取：
     csc /target:winexe /optimize+ /platform:anycpu /win32icon:app.ico \
       /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.dll \
       /resource:NextBoot-source.ps1,NextBootGui.refind-next.ps1 \
       /out:NextBoot-GUI.exe NextBootGui.cs
+  说明：exe 内已用 C# 的 IsAdmin + runas 自行提权，不依赖嵌入式 manifest，
+  因此构建环境里 /win32manifest 未能嵌入不影响提权行为。
 
 ======================================================
 单文件 exe 版（推荐）

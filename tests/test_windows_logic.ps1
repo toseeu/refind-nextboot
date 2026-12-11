@@ -1,5 +1,5 @@
 ﻿<#
-Windows 脚本 v0.2.0 逻辑测试：注入、匹配、卷名、候选、标记、对齐。
+Windows 脚本 v0.2.0 定稿规则逻辑测试：注入、匹配、卷名、候选、标记、对齐。
 
 不依赖真实 Windows 环境：
   - 读取仓库根目录 windows/refind-next.ps1，截掉主流程入口，只加载函数定义；
@@ -45,6 +45,15 @@ function Check([string]$name, $got, $want) {
 $auto = 'Boot EFI\OC\OpenCore.efi from EFI System Partition'
 $cfgFull = 'Boot opencore from EFI'
 $guid = 'F10D2B32-A0C1-4F8B-BE08-6A90F3BA073A'
+
+Write-Host '=== 0. 惰性 Add-Type（GUI 卡顿修复的结构性断言）==='
+# Add-Type 必须只在 Ensure-EfiVarApi 函数体内，顶层不再无条件编译 C#；
+# 否则 GUI 每次新起 powershell（含 app-list）都要重编译，拖慢界面。
+$fnAt = $text.IndexOf('function Ensure-EfiVarApi')
+$addAt = $text.IndexOf('Add-Type -TypeDefinition')
+Check 'Ensure-EfiVarApi 函数存在' ($fnAt -ge 0) $true
+Check 'Add-Type 在函数之后(非顶层)' (($fnAt -ge 0) -and ($addAt -gt $fnAt)) $true
+Check '驱动变量EfiVarApiReady存在' $text.Contains('$script:EfiVarApiReady') $true
 
 Write-Host '=== 1. Test-Guid GUID 识别 ==='
 Check 'GUID识别' (Test-Guid $guid) $true

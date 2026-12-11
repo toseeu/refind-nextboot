@@ -104,9 +104,27 @@ namespace NextBootGui
                 CreateNoWindow = true
             };
             var proc = Process.Start(psi);
-            string outText = proc.StandardOutput.ReadToEnd();
-            string errText = proc.StandardError.ReadToEnd();
-            proc.WaitForExit();
+            // 死锁修复：stdout 与 stderr 必须并行读取。
+            // 旧写法先 ReadToEnd(stdout) 再 ReadToEnd(stderr)，一旦子进程往 stderr
+            // 写入超过管道缓冲区（ps1 里大量 Write-Host 走 stderr），子进程阻塞在
+            // 写 stderr、父进程死等 stdout 结束 —— UI 线程永久冻结，表现为
+            // “点按钮后卡住”，且 finally 里的 app-cleanup 清理也走不完。
+            // 用后台线程并行读 stderr（.NET 4.0 没有 ReadToEndAsync，故用 Thread）。
+            string errText = null;
+            var errThread = new System.Threading.Thread(() =>
+            {
+                try { errText = proc.StandardError.ReadToEnd(); }
+                catch { errText = null; }
+            });
+            errThread.IsBackground = true;
+            errThread.Start();
+            string outText = null;
+            try { outText = proc.StandardOutput.ReadToEnd(); }
+            finally
+            {
+                proc.WaitForExit();
+                errThread.Join();
+            }
             if (!string.IsNullOrEmpty(errText)) outText += "\n" + errText;
             return outText;
         }

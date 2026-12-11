@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""macOS 脚本 v0.2.0 逻辑测试：注入、匹配、卷名、候选、标记、对齐。
+"""macOS 脚本 v0.2.0 定稿规则逻辑测试：注入、匹配、卷名、候选、标记、对齐。
 
 不依赖 macOS 本机环境：所有 diskutil 调用都用 mock 的 plist 数据替代，
 可在任意平台的 Python 3 上运行（CI 的 ubuntu-latest 即可）。

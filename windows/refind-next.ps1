@@ -5,10 +5,17 @@ $NOTE_KEY = '_note'
 $CONFIG_NOTE = '此文件由 NextBoot 工具自动生成：记录 rEFInd 自定义别名到启动项标题的映射。删除不影响 rEFInd 启动，但会丢失这些别名记录。'
 $EFIVAR_GUID = '{36d08fa7-cf0b-42f5-8f14-68df73ed3740}'
 
-# EFI 变量 API：只在 use_nvram true 时兜底尝试；失败不影响磁盘文件模式
-$EFI_VAR_API_OK = $true
-try {
-Add-Type -TypeDefinition @'
+# EFI 变量 API：只在 use_nvram true 时兜底尝试；失败不影响磁盘文件模式。
+# 惰性编译：GUI 每次按钮操作都会新起一个 powershell.exe；若顶层无条件 Add-Type，
+# 连最常用的 app-list（界面加载/刷新/捕获/删除）都要付出一次 C# 编译开销，拖慢界面。
+# 改为首次真正读写 NVRAM 时才编译一次（进程内缓存），app-list 等纯磁盘命令不再编译。
+$script:EFI_VAR_API_OK = $true
+$script:EfiVarApiReady = $false
+function Ensure-EfiVarApi {
+    if ($script:EfiVarApiReady) { return $script:EFI_VAR_API_OK }
+    $script:EfiVarApiReady = $true
+    try {
+        Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
 public static class RefindEfiVar {
@@ -57,8 +64,10 @@ public static class RefindEfiVar {
     }
 }
 '@
-} catch {
-    $EFI_VAR_API_OK = $false
+    } catch {
+        $script:EFI_VAR_API_OK = $false
+    }
+    return $script:EFI_VAR_API_OK
 }
 
 function Find-RefindDirs([string]$root) {
@@ -334,13 +343,13 @@ function Enable-DiskVars($entry) {
 }
 
 function Set-NvramPrevious([string]$value) {
-    if (-not $EFI_VAR_API_OK) { return $false }
+    if (-not (Ensure-EfiVarApi)) { return $false }
     $bytes = [System.Text.Encoding]::Unicode.GetBytes($value) + [byte[]](0, 0)
     return [RefindEfiVar]::SetVar('PreviousBoot', $EFIVAR_GUID, $bytes, 0x7)
 }
 
 function Get-NvramPrevious {
-    if (-not $EFI_VAR_API_OK) { return $null }
+    if (-not (Ensure-EfiVarApi)) { return $null }
     $bytes = [RefindEfiVar]::GetVar('PreviousBoot', $EFIVAR_GUID)
     if ($null -eq $bytes) { return $null }
     return ([System.Text.Encoding]::Unicode.GetString($bytes)).TrimEnd([char]0)
