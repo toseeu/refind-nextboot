@@ -40,8 +40,8 @@ Compared with v0.1.0, this release makes "boot next time" match the exact entry 
 - **Injection uses rEFInd's real menu titles.** The value written is the full title shown in the menu, `Boot <title> from <volume>` (for example `Boot opencore from EFI`), so each choice maps to exactly one menu entry.
 - **`volume` support.** A volume label in a `menuentry` is used directly; a GUID is resolved to its partition name; with no `volume`, no `from` clause is added; a nameless volume uses `EFI System Partition`.
 - **A focused candidate list.** The menu shows configured `menuentry` entries plus custom entries you captured in "More settings", with the current entry marked in place.
-- **The current entry is marked with a trailing `← 当前`**, always at the far right of the name so the reboot-number column stays aligned.
-- **Custom entries show only the name you chose.** The alias is the display name; the full title stays in the record for injection.
+- **The current entry is marked `← 当前` in the menu, consistently across all three platforms.**
+- **Custom entries show only the name you chose.** The alias is used as the display name in the menu.
 - **New Windows GUI.** `NextBoot-GUI.exe` offers point-and-click selection; the original `NextBoot-Windows.exe` keyboard menu remains. The Windows version automatically unmounts the temporary EFI partition when it finishes.
 - Six assets instead of five (the new `NextBoot-GUI.exe`).
 
@@ -52,8 +52,8 @@ Compared with v0.1.0, this release makes "boot next time" match the exact entry 
 - **按 rEFInd 真实菜单标题注入**：写入的是菜单上显示的完整标题 `Boot <标题> from <卷名>`（例如 `Boot opencore from EFI`），与菜单项一一对应；选择哪一项，下次就进入哪一项。
 - **支持 `volume` 字段**：`menuentry` 写了卷名，就按该卷名写入；写的是 GUID，会自动解析成对应分区名；没写 `volume`，标题里就不带 `from`；卷本身没有名字时，使用 `EFI System Partition`。
 - **候选列表聚焦配置与捕获项**：菜单列出配置中的 `menuentry` 和你在「更多设置」里捕获的自定义项，当前启动项就在其中标出。
-- **当前项标记在行尾 `← 当前`**：位置固定在名字最右侧，编号列保持整齐。
-- **自定义项只显示你取的名字**：别名直接作为显示名，完整标题保存在记录里用于注入。
+- **当前启动项在菜单中标出 `← 当前`，三端显示一致。**
+- **自定义项只显示你取的名字**：菜单里直接用别名作为显示名。
 - **Windows 新增图形界面**：`NextBoot-GUI.exe` 支持鼠标点选，原有的 `NextBoot-Windows.exe` 键盘菜单版继续提供；Windows 版操作完成后会自动卸载临时挂载的 EFI 分区。
 - 附件从 5 个增加到 6 个（新增 `NextBoot-GUI.exe`）。
 
