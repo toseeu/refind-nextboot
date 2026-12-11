@@ -39,9 +39,9 @@ catch { W "Get-Partition 失败: $($_.Exception.Message)" }
 W "分区数: $($allParts.Count)"
 foreach ($p in $allParts) {
     $vv = Get-Volume -Partition $p -ErrorAction SilentlyContinue
-    $lbl = if ($null -eq $vv) { '<null>' } else "'$($vv.FileSystemLabel)'"
-    $fs  = if ($null -eq $vv) { '<null>' } else "'$($vv.FileSystem)'"
-    $uid = if ($null -eq $vv) { '<null>' } else "'$($vv.UniqueId)'"
+    $lbl = if ($null -eq $vv) { '<null>' } else { "'$($vv.FileSystemLabel)'" }
+    $fs  = if ($null -eq $vv) { '<null>' } else { "'$($vv.FileSystem)'" }
+    $uid = if ($null -eq $vv) { '<null>' } else { "'$($vv.UniqueId)'" }
     $ap  = if ($p.AccessPaths) { ($p.AccessPaths -join ',') } else { '(none)' }
     W ("disk={0} part={1} guid={2} type={3}" -f $p.DiskNumber, $p.PartitionNumber, $p.Guid, $p.GptType)
     W ("    access=[{0}] volLabel={1} fs={2} uniqueId={3}" -f $ap, $lbl, $fs, $uid)
