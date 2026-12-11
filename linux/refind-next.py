@@ -313,6 +313,64 @@ def resolve_target(cfg, name):
     return name.strip()
 
 
+_VOL_LABEL_CACHE = {}
+
+
+def _is_guid(s):
+    """判断是否为 GPT 分区 GUID（XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX，可带花括号）。"""
+    return bool(re.fullmatch(
+        r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
+        (s or "").strip().strip("{}")))
+
+
+# rEFInd GetVolumeName() 的回退规则：FsName → PartName（排除下列通用名）→ "<类型> volume"。
+_ESP_TYPE_GUID = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+REFIND_IGNORE_PART_NAMES = {"microsoft basic data", "linux filesystem", "apple hfs/hfs+"}
+_FAKE_VOLUME_NAMES = {"", "no name", "untitled", "unnamed", "new volume"}
+
+
+def resolve_volume_label(v):
+    """把 menuentry volume 行的值转成 rEFInd 标题里 from 后面显示的卷名。
+    普通卷名原样返回；GUID 用 lsblk 反查 PARTUUID/UUID，按卷标 → 分区名 →
+    ESP 固定回退 → 文件系统类型 + " volume" 取值。卷标为空时 rEFInd 不会叫
+    "no name"，无卷标 ESP 显示 "EFI System Partition"。"""
+    s = (v or "").strip()
+    if not s:
+        return ""
+    if not _is_guid(s):
+        return s
+    key = s.strip("{}").upper()
+    if key in _VOL_LABEL_CACHE:
+        return _VOL_LABEL_CACHE[key]
+    label = ""
+    try:
+        out = subprocess.check_output(
+            ["lsblk", "-J", "-o", "NAME,PARTUUID,UUID,LABEL,PARTLABEL,FSTYPE,PARTTYPE"],
+            stderr=subprocess.DEVNULL)
+        devices = json.loads(out.decode("utf-8", "replace")).get("blockdevices", [])
+        for dev in devices:
+            if ((dev.get("partuuid") or "").upper() == key or
+                    (dev.get("uuid") or "").upper() == key):
+                name = (dev.get("label") or "").strip()
+                if name.lower() not in _FAKE_VOLUME_NAMES:
+                    label = name
+                if not label:
+                    part = (dev.get("partlabel") or "").strip()
+                    if part and part.lower() not in REFIND_IGNORE_PART_NAMES:
+                        label = part
+                if not label and (dev.get("parttype") or "").upper() == _ESP_TYPE_GUID:
+                    label = "EFI System Partition"
+                if not label:
+                    fs = (dev.get("fstype") or "").strip()
+                    if fs:
+                        label = fs + " volume"
+                break
+    except Exception:
+        label = ""
+    _VOL_LABEL_CACHE[key] = label
+    return label
+
+
 def _brace_delta(text):
     """统计一行里未被注释或引号包裹的 { } 净差（用于跟踪 menuentry 块深度）。"""
     delta = 0
@@ -336,8 +394,8 @@ def _brace_delta(text):
 def parse_menu_entries(dirs):
     """从生效配置链里解析出 menuentry 标题（rEFInd 真实显示的启动项）。
     只保留未禁用的项——默认 refind.conf 里大量 disabled 的示例项会被过滤，不显示。
-    同时并入 refind-nextboot-aliases.json 里的自定义别名。
-    返回 [{value, label, source}, ...]。"""
+    同时并入 refind-nextboot-aliases.json 里的自定义项。
+    返回 [{value, label, source, vol}, ...]。"""
     titles = []
     seen = set()
     current = None
@@ -367,6 +425,15 @@ def parse_menu_entries(dirs):
                 current = None
                 depth = 0
                 continue
+            # 主块级的 volume 行决定 rEFInd 拼标题时 'from' 后面的卷名。
+            # 没写 volume 就不写 from；写了 GUID 则反查分区名，不能写 GUID 原文。
+            if depth == 1:
+                vm = re.match(r'^\s*volume\s+(.+?)\s*$', text, re.I)
+                if vm:
+                    v = vm.group(1).strip()
+                    if len(v) >= 2 and v[0] in ('"', "'") and v[-1] == v[0]:
+                        v = v[1:-1]
+                    current["vol"] = resolve_volume_label(v)
             depth += _brace_delta(text)
             if depth <= 0:
                 current = None
@@ -374,8 +441,6 @@ def parse_menu_entries(dirs):
     # 过滤掉禁用项
     titles = [t for t in titles if not t.pop("_disabled", False)]
     # 并入捕获记录：只并入"配置里没有"的标题（rEFInd 自动扫描识别的系统）。
-    # 配置里已有的启动项直接用真实标题 + 编号操作，不再追加别名显示——
-    # 否则每捕获一次就往同一项后面累一个 "（别名：xxx）"，越变越长。
     cfg = load_config(dirs)
     for alias, value in cfg.items():
         value = (value or "").split("\x00", 1)[0].strip()
@@ -384,14 +449,20 @@ def parse_menu_entries(dirs):
         if value.lower() in seen:
             continue
         seen.add(value.lower())
-        titles.append({"value": value, "label": "%s → %s" % (alias, value),
-                       "source": "自定义"})
+        # 自定义项只显示用户取的名字，完整标题在 value 供注入/反查。
+        titles.append({"value": value, "label": alias, "source": "自定义"})
     return titles
 
 
 def _conf_titles(dirs):
-    """配置里真实启用的启动项标题（小写集合），用于判断别名是否冗余。"""
+    """配置里真实启用的启动项标题（小写集合）。"""
     return {t["value"].lower() for t in parse_menu_entries(dirs) if t["source"] == "配置"}
+
+
+def _conf_injected_titles(dirs):
+    """配置项按各自 volume 行构造出的完整注入标题列表。"""
+    return [injected_title(t["value"], t.get("vol", ""))
+            for t in parse_menu_entries(dirs) if t["source"] == "配置"]
 
 
 def current_value(entries):
@@ -402,23 +473,57 @@ def current_value(entries):
     return cur.split("\x00", 1)[0].strip() if cur else ""
 
 
+def extract_volume(cur):
+    """从 PreviousBoot 完整标题里提取卷名（仅作信息展示/测试保留，注入时绝不用）。"""
+    if not cur:
+        return ""
+    s = cur.split("\x00", 1)[0].strip()
+    m = re.search(r".*\sfrom\s+(.+)$", s, re.I)
+    return m.group(1).strip() if m else ""
+
+
+def injected_title(title, vol):
+    """把 menuentry 短标题构造成 rEFInd 真实菜单标题：写了 volume 就带 from。"""
+    t = "Boot " + title
+    if vol:
+        t += " from " + vol
+    return t
+
+
 def _match_current(cur, value):
-    """模拟 rEFInd 的 StriSubCmp：当前项与菜单标题互相包含即视为同一项。"""
+    """rEFInd StriSubCmp(PreviousBoot, Title)：cur 是子串，value 是母串。"""
     if not cur or not value:
         return False
-    a, b = cur.lower().strip(), value.lower().strip()
-    return a in b or b in a
+    return cur.lower().strip() in value.lower().strip()
 
 
 def menu_items(entries):
     """返回 (启动项列表, 当前启动项)。
-    当前启动项若不在配置/捕获记录里（rEFInd 自动扫描出的系统），补到列表最前，
-    这样 App 里默认高亮的就是当前系统，而不是第一项 WIN。"""
-    items = parse_menu_entries(entries[0][2]) if entries else []
+    配置项的 value 升级为完整注入标题；捕获项保持 rEFInd 写回的完整串。
+    候选只包含配置 menuentry + 已捕获自定义项，未录入的自动项不补进来。
+    当前项用 current 字段标记，首次命中即停。"""
     cur = current_value(entries)
-    if cur and not any(_match_current(cur, t["value"]) for t in items):
-        items = [{"value": cur, "label": "（当前）" + cur, "source": "当前"}] + items
+    raw = parse_menu_entries(entries[0][2]) if entries else []
+    items = []
+    for t in raw:
+        t = dict(t)
+        if t["source"] == "配置":
+            t["value"] = injected_title(t["value"], t.get("vol", ""))
+        items.append(t)
+    if cur:
+        for t in items:
+            if _match_current(cur, t["value"]):
+                t["current"] = True
+                break
     return items, cur
+
+
+CURRENT_MARK = "  ← 当前"  # 当前启动项标记
+
+
+def item_tags(t):
+    """只返回当前项的箭头标记，不进 label 主体，避免破坏对齐与反查。"""
+    return CURRENT_MARK if t.get("current") else ""
 
 
 def enable_disk_vars(dirs):
@@ -489,6 +594,12 @@ def do_set(entries, name, raw=False):
     target = name if raw else resolve_target(load_config(entries[0][2]), name)
     # rEFInd 的写文件不会截断，文件里可能有历史残留；取第一个 NUL 前的有效字符串。
     target = target.split("\x00", 1)[0].strip()
+    if not raw:
+        # 命令行 set：别名解析后若是配置短标题，按该项自己的 volume 升级为完整标题。
+        for t in parse_menu_entries(entries[0][2]):
+            if t["source"] == "配置" and t["value"].lower() == target.lower():
+                target = injected_title(t["value"], t.get("vol", ""))
+                break
     if not target:
         sys.exit("错误：目标为空")
     total = 0
@@ -566,7 +677,7 @@ def submenu_more(entries):
             if cur in ("(无)", "(未找到 rEFInd)"):
                 print("当前启动项为空，无法捕获。"); _pause(); continue
             # 配置里已有的项，主菜单已经能直接选，没必要再捕获
-            if cur.lower() in _conf_titles(entries[0][2]):
+            if any(_match_current(cur, v) for v in _conf_injected_titles(entries[0][2])):
                 print("当前启动项 “%s” 已在配置里，主菜单可直接选择，无需捕获。" % cur)
                 _pause(); continue
             print("读到的当前启动项: %s" % repr(cur))
@@ -665,8 +776,10 @@ def app_list(entries):
     items, cur = menu_items(entries)
     nums = _normal_numbers(len(items))
     for num, t in zip(nums, items):
-        mark = "1" if _match_current(cur, t["value"]) else "0"
-        print("%d\t%s\t%s\t%s" % (num, t["label"], t["value"], mark))
+        is_cur = bool(t.get("current"))
+        mark = "1" if is_cur else "0"
+        shown = t["label"] + item_tags(t)
+        print("%d\t%s\t%s\t%s" % (num, shown, t["value"], mark))
 
 
 def app_set(entries, num_str, reboot):
@@ -686,7 +799,7 @@ def app_set(entries, num_str, reboot):
         return
     target = items[nums.index(v)]["value"]
     do_set(entries, target, raw=True)
-    print("[完成] 下次启动将进入：%s" % target)
+    print("[完成] 已注入完整标题：%s" % target)
     if reboot:
         _reboot_now()
 
@@ -718,7 +831,7 @@ def app_capture(entries, alias):
     if not cur:
         print("ERR:当前启动项为空，无法捕获")
         return
-    if cur.lower() in _conf_titles(entries[0][2]):
+    if any(_match_current(cur, v) for v in _conf_injected_titles(entries[0][2])):
         print("[跳过] 当前启动项已在配置里，主菜单可直接选，无需捕获。")
         return
     alias = (alias or "").strip().lower()
@@ -776,9 +889,10 @@ def interactive(entries):
         items, _ = menu_items(entries)
         nums = _normal_numbers(len(items))
         print("\n下次启动进入:")
-        print("  编号) 系统              编号×10 = 设置并立即重启")
+        print("  编号) 系统              编号×10 = 立即重启")
         for num, t in zip(nums, items):
-            print("  %2d) %-18s %3d) 重启进入" % (num, t["label"], num * 10))
+            tail = item_tags(t)
+            print("  %2d) %-18s %3d) 重启进入%s" % (num, t["label"], num * 10, tail))
         print("  m) 更多设置（捕获当前系统 / 命名 / 状态）")
         print("  0) 退出")
         c = input("\n请选择: ").strip()

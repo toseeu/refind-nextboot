@@ -30,12 +30,32 @@
 
 - rEFInd 的“上次启动项”是 EFI 变量 `PreviousBoot`（GUID `36d08fa7-cf0b-42f5-8f14-68df73ed3740`）。
 - 在 `use_nvram false` 下，它实际是 ESP 上的文件 `EFI/refind/vars/PreviousBoot`（UTF-16LE + NUL 结尾）。
-- 工具只写这个文件；匹配规则与 rEFInd 一致（大小写不敏感子串）。
+- 工具只写这个文件；匹配规则与 rEFInd 一致：`PreviousBoot` 是子串、菜单标题是母串，大小写不敏感，首次命中即停。
 - 启动项列表来自 `refind.conf` **及其主配置里的 `include`**（include 不递归），自动隐藏 `disabled` 示例项。
+
+## v0.2.0 更新说明 / What's New
+
+**中文**
+
+- 注入标题改为 rEFInd 真实标题：配置里的 `menuentry "opencore"` 写成 `Boot opencore from <卷名>`；没写 `volume` 就只写 `Boot opencore`，不再让短关键词误命中自动扫描项。
+- `volume` 支持卷名或 GUID：GUID 反查分区名；空卷标回退 `EFI System Partition`，不会写 `NO NAME`，也不会把 GUID 原文写进 `from`。
+- 候选列表只显示配置里的 `menuentry` 和已捕获的自定义项；未录入的自动扫描系统不再塞进列表。
+- 当前启动项只在行尾标 `← 当前`，首次命中即停；删掉多余表头提示，重启编号列保持对齐。
+- 自定义项只显示你取的名字，不再追加完整标题，也不加任何特殊图标。
+- Windows 另修复 EFI 临时盘符残留：操作结束、重启前、退出时都会卸载；卸载失败则取消重启。
+
+**English**
+
+- Injected titles now match rEFInd's real menu titles: `menuentry "opencore"` becomes `Boot opencore from <volume>`, or just `Boot opencore` when no `volume` is set. Short keywords no longer match auto-scanned entries by mistake.
+- `volume` accepts a label or a GUID; GUIDs are resolved to the partition name. An empty label falls back to `EFI System Partition` — never `NO NAME`, and never the raw GUID.
+- The candidate list contains only configured `menuentry` entries and captured custom entries; unrecorded auto-detected systems are no longer inserted.
+- The current entry is marked only with `← 当前` at the end of its row (first match wins). No header hint, and the reboot-number column stays aligned.
+- Custom entries show only the name you chose — no full title and no special icon.
+- Windows only: temporary EFI drive letters are unmounted after each operation, before reboot, and on exit; a failed unmount cancels the reboot.
 
 ## 功能
 
-- 三端一致的交互菜单：实时列出真实启动项，当前项自动标记/高亮。
+- 三端一致的交互菜单：实时列出真实启动项，当前项仅在行尾标 `← 当前`；候选只含配置 menuentry 与已捕获自定义项。
 - 编号跳过 10 的倍数：`1~9, 11~19, 21...`；输入**编号×10** = 设置并立即重启。
 - `m` 更多设置：捕获当前启动项、自定义别名、查看状态、删除记录、启用磁盘变量。
 - 自动扫描出来的系统（配置里没有的）也能捕获为别名，写入 `refind-nextboot-aliases.json`。
@@ -80,6 +100,8 @@ sudo python3 macos/refind-next.py
 - 或把 `windows/refind-next.bat` 和 `windows/refind-next.ps1` 放同目录，双击 bat（极客版，改逻辑无需重编译）。
 
 > 三者共用同一份 ps1 逻辑，功能一致，只是交互方式不同。GUI 版尚未在真机验证窗口显示，首次使用建议先试「仅设置下次启动」。
+
+> EFI 分区盘符只在操作期间临时挂载：非 rEFInd 分区扫描后立即卸载，每个命令结束都会卸载，选择重启时会在 `shutdown` 之前显式卸载。只清理工具自己创建的盘符，不碰用户已挂载的盘符；残留盘符可用 `refind-next.ps1 app-cleanup` 清理。
 
 > ps1 必须保持 **UTF-8 BOM + CRLF**，否则 PowerShell 5.1 会误读中文并破坏语法。
 

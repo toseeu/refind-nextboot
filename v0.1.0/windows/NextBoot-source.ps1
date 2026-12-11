@@ -1,0 +1,778 @@
+﻿$ErrorActionPreference = 'Stop'
+$VAR_NAME = 'PreviousBoot'
+$CONFIG_NAME = 'refind-nextboot-aliases.json'
+$NOTE_KEY = '_note'
+$CONFIG_NOTE = '此文件由 NextBoot 工具自动生成：记录 rEFInd 自定义别名到启动项标题的映射。删除不影响 rEFInd 启动，但会丢失这些别名记录。'
+$EFIVAR_GUID = '{36d08fa7-cf0b-42f5-8f14-68df73ed3740}'
+
+# EFI 变量 API：只在 use_nvram true 时兜底尝试；失败不影响磁盘文件模式
+$EFI_VAR_API_OK = $true
+try {
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RefindEfiVar {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LUID { public uint LowPart; public int HighPart; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TOKEN_PRIVILEGES { public uint PrivilegeCount; public LUID Luid; public uint Attributes; }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool OpenProcessToken(IntPtr ProcessHandle, uint DesiredAccess, out IntPtr TokenHandle);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+    [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    public static extern bool AdjustTokenPrivileges(IntPtr TokenHandle, bool DisableAllPrivileges, ref TOKEN_PRIVILEGES NewState, uint BufferLength, IntPtr PreviousState, IntPtr ReturnLength);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern bool SetFirmwareEnvironmentVariableEx(string lpName, string lpGuid, byte[] pValue, uint nSize, uint dwAttributes);
+    [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+    public static extern uint GetFirmwareEnvironmentVariableEx(string lpName, string lpGuid, byte[] lpBuffer, uint nSize, out uint pdwAttributes);
+    public static void EnablePrivilege() {
+        IntPtr hToken;
+        if (!OpenProcessToken(System.Diagnostics.Process.GetCurrentProcess().Handle, 0x0002 | 0x0008, out hToken)) return;
+        LUID luid;
+        if (LookupPrivilegeValue(null, "SeSystemEnvironmentPrivilege", out luid)) {
+            TOKEN_PRIVILEGES tp = new TOKEN_PRIVILEGES();
+            tp.PrivilegeCount = 1;
+            tp.Luid = luid;
+            tp.Attributes = 0x00000002;
+            AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero);
+        }
+        CloseHandle(hToken);
+    }
+    public static bool SetVar(string name, string guid, byte[] data, uint attrs) {
+        EnablePrivilege();
+        return SetFirmwareEnvironmentVariableEx(name, guid, data, (uint)data.Length, attrs);
+    }
+    public static byte[] GetVar(string name, string guid) {
+        EnablePrivilege();
+        byte[] buf = new byte[8192];
+        uint attrs;
+        uint n = GetFirmwareEnvironmentVariableEx(name, guid, buf, (uint)buf.Length, out attrs);
+        if (n == 0) return null;
+        byte[] result = new byte[n];
+        Array.Copy(buf, result, n);
+        return result;
+    }
+}
+'@
+} catch {
+    $EFI_VAR_API_OK = $false
+}
+
+function Find-RefindDirs([string]$root) {
+    $dirs = @()
+    $seen = @{}
+    foreach ($rel in @('EFI\refind', 'EFI\BOOT', 'efi\refind', 'efi\boot', 'EFI\Refind')) {
+        $d = Join-Path $root $rel
+        if (Test-Path -LiteralPath $d -PathType Container) {
+            $key = $d.ToLower()
+            if ($seen.ContainsKey($key)) { continue }
+            $names = @(Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name.ToLower() })
+            $hasConf = $names -contains 'refind.conf'
+            $hasEfi = @($names | Where-Object { $_.StartsWith('refind') -and $_.EndsWith('.efi') }).Count -gt 0
+            if ($hasConf -or $hasEfi) { $dirs += $d; $seen[$key] = $true }
+        }
+    }
+    return $dirs
+}
+
+# 临时挂载的盘符登记在用户目录，仅用于异常退出（崩溃/强杀）后的兜底清理。
+# 只清理这里登记过的路径，绝不碰用户自己挂载的盘符。
+$MOUNT_STATE_FILE = Join-Path $env:LOCALAPPDATA 'refind-nextboot\mount-state.json'
+$script:EspState = $null
+$script:UnmountFailures = 0
+
+function Load-MountState {
+    $list = New-Object System.Collections.ArrayList
+    if (-not $MOUNT_STATE_FILE) { return ,$list }
+    if (-not (Test-Path -LiteralPath $MOUNT_STATE_FILE -PathType Leaf)) { return ,$list }
+    try {
+        $obj = Get-Content -LiteralPath $MOUNT_STATE_FILE -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($it in @($obj)) { [void]$list.Add($it) }
+    } catch { }
+    # 用一元逗号阻止 PowerShell 把 ArrayList 展开成管道元素（空列表会变成 $null）
+    return ,$list
+}
+
+function Save-MountState($list) {
+    if (-not $MOUNT_STATE_FILE) { return }
+    $dir = Split-Path -Parent $MOUNT_STATE_FILE
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (@($list).Count -eq 0) { $json = '[]' } else { $json = @($list) | ConvertTo-Json -Depth 3 -Compress }
+    $enc = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    [System.IO.File]::WriteAllText($MOUNT_STATE_FILE, $json, $enc)
+}
+
+function Register-TempPath([int]$disk, [int]$part, [string]$path) {
+    $list = Load-MountState
+    foreach ($it in @($list)) {
+        if ([string]$it.Path -eq $path) { return }
+    }
+    [void]$list.Add([pscustomobject]@{ Disk = $disk; Part = $part; Path = $path; Pid = $PID; At = (Get-Date).ToString('o') })
+    Save-MountState $list
+}
+
+function Unregister-TempPath([string]$path) {
+    $list = Load-MountState
+    $keep = New-Object System.Collections.ArrayList
+    foreach ($it in @($list)) {
+        if ([string]$it.Path -ne $path) { [void]$keep.Add($it) }
+    }
+    Save-MountState $keep
+}
+
+function Remove-TempPaths($removals) {
+    foreach ($r in @($removals)) {
+        $removed = $true
+        try {
+            Remove-PartitionAccessPath -DiskNumber $r.Disk -PartitionNumber $r.Part -AccessPath $r.Path -ErrorAction Stop
+        } catch {
+            $removed = $false
+            $script:UnmountFailures++
+        }
+        if ($removed) { try { Unregister-TempPath ([string]$r.Path) } catch { } }
+    }
+}
+
+function Remove-CurrentEspState {
+    if ($null -ne $script:EspState) {
+        Remove-TempPaths $script:EspState.Removals
+        $script:EspState = $null
+    }
+}
+
+function Clear-StaleMounts {
+    # 只清理登记过、且创建它的进程已退出的盘符（上次崩溃/强杀遗留）
+    $list = Load-MountState
+    $stale = New-Object System.Collections.ArrayList
+    foreach ($it in @($list)) {
+        $alive = $false
+        if ($it.Pid) {
+            try {
+                if (Get-Process -Id ([int]$it.Pid) -ErrorAction SilentlyContinue) { $alive = $true }
+            } catch { }
+        }
+        if (-not $alive) { [void]$stale.Add($it) }
+    }
+    Remove-TempPaths $stale
+}
+
+function Get-EspState {
+    $entries = @()
+    $removals = New-Object System.Collections.ArrayList
+    $esps = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' })
+    foreach ($p in $esps) {
+        $paths = @()
+        $added = $null
+        if ($p.AccessPaths) { $paths = @($p.AccessPaths | Where-Object { $_ -match '^[A-Za-z]:\\' }) }
+        if ($paths.Count -eq 0) {
+            foreach ($letter in @('S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z')) {
+                $ap = "${letter}:\"
+                if (Test-Path -LiteralPath $ap) { continue }
+                try {
+                    Add-PartitionAccessPath -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -AccessPath $ap -ErrorAction Stop
+                    $paths = @($ap)
+                    $added = [pscustomobject]@{ Disk = $p.DiskNumber; Part = $p.PartitionNumber; Path = $ap }
+                    Register-TempPath $p.DiskNumber $p.PartitionNumber $ap
+                    [void]$removals.Add($added)
+                    break
+                } catch { }
+            }
+        }
+        if ($paths.Count -eq 0) { continue }
+        $foundDirs = @()
+        $foundRoot = $null
+        foreach ($path in $paths) {
+            $root = $path
+            if (-not $root.EndsWith('\')) { $root += '\' }
+            if (-not (Test-Path -LiteralPath $root)) { continue }
+            $dirs = @(Find-RefindDirs $root)
+            if ($dirs.Count -gt 0) { $foundDirs = $dirs; $foundRoot = $root; break }
+        }
+        if ($foundDirs.Count -gt 0) {
+            # rEFInd 所在分区：本次操作期间保留临时盘符
+            $entries += [pscustomobject]@{ Disk = $p.DiskNumber; Partition = $p.PartitionNumber; Root = $foundRoot; Dirs = $foundDirs }
+        } elseif ($null -ne $added) {
+            # 非 rEFInd 分区：扫描完立即卸载，不让无关磁盘保持挂载
+            Remove-TempPaths @($added)
+            [void]$removals.Remove($added)
+        }
+    }
+    $state = @{ Entries = $entries; Removals = @($removals) }
+    $script:EspState = $state
+    return $state
+}
+
+function Read-Previous($entry) {
+    # rEFInd 官方 use_nvram false 时只从 EFI/refind/vars/ 读写 PreviousBoot；
+    # 根目录 refind-vars/ 是早期遗留的冗余副本，不再读写。
+    foreach ($d in $entry.Dirs) {
+        $p = Join-Path (Join-Path $d 'vars') $VAR_NAME
+        if (Test-Path -LiteralPath $p -PathType Leaf) {
+            $b = [System.IO.File]::ReadAllBytes($p)
+            return @(([System.Text.Encoding]::Unicode.GetString($b)).TrimEnd([char]0), $p)
+        }
+    }
+    return @($null, $null)
+}
+
+function Write-Previous($entry, [string]$value) {
+    $bytes = [System.Text.Encoding]::Unicode.GetBytes($value) + [byte[]](0, 0)
+    $written = @()
+    foreach ($d in $entry.Dirs) {
+        $vdir = Join-Path $d 'vars'
+        if (-not (Test-Path -LiteralPath $vdir)) { New-Item -ItemType Directory -Path $vdir -Force | Out-Null }
+        $p = Join-Path $vdir $VAR_NAME
+        [System.IO.File]::WriteAllBytes($p, $bytes)
+        $written += $p
+    }
+    return $written
+}
+
+function Get-ConfigLines($entry) {
+    # 用显式栈 + 局部集合展开 include，避开 $Matches / $script: 作用域 / 嵌套函数递归的坑
+    $result = New-Object System.Collections.ArrayList
+    if ($entry.Dirs.Count -eq 0) { return @() }
+    $main = Join-Path $entry.Dirs[0] 'refind.conf'
+    if (-not (Test-Path -LiteralPath $main -PathType Leaf)) { return @() }
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $stack = New-Object System.Collections.Stack
+    $stack.Push([pscustomobject]@{ Path = $main; Allow = $true })
+    while ($stack.Count -gt 0) {
+        $frame = $stack.Pop()
+        $path = [string]$frame.Path
+        $allow = [bool]$frame.Allow
+        $real = [System.IO.Path]::GetFullPath($path)
+        if ($seen.Contains($real)) { continue }
+        [void]$seen.Add($real)
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        $base = Split-Path -Parent $path
+        $lines = @(Get-Content -LiteralPath $path -Encoding UTF8 -ErrorAction SilentlyContinue)
+        foreach ($line in $lines) {
+            $m = [regex]::Match($line, '^\s*include\s+(\S+)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+            if ($allow -and $m.Success) {
+                $inc = $m.Groups[1].Value.Trim().Trim([char]34, [char]39).Replace('\', '/')
+                $incPath = if ([System.IO.Path]::IsPathRooted($inc)) { $inc } else { Join-Path $base $inc }
+                $stack.Push([pscustomobject]@{ Path = $incPath; Allow = $false })
+            } else {
+                [void]$result.Add([pscustomobject]@{ File = $path; Line = $line })
+            }
+        }
+    }
+    return @($result)
+}
+
+function Get-ActiveUseNvram($entry) {
+    $src = $null; $line = $null; $value = $null
+    foreach ($item in (Get-ConfigLines $entry)) {
+        if ($item.Line -match '^\s*use_nvram\s+(\S+)') {
+            $src = $item.File; $line = $item.Line
+            $value = ($Matches[1].ToLower() -in @('true', 'on', '1'))
+        }
+    }
+    if ($null -eq $src) { return [pscustomobject]@{ File = $null; Line = $null; Value = $true } }
+    return [pscustomobject]@{ File = $src; Line = $line; Value = $value }
+}
+
+function Detect-UseNvram($entry) { return (Get-ActiveUseNvram $entry).Value }
+
+function Load-Targets($entry) {
+    $cfg = @{}
+    if ($entry.Dirs.Count -eq 0) { return $cfg }
+    $p = Join-Path $entry.Dirs[0] $CONFIG_NAME
+    if (Test-Path -LiteralPath $p -PathType Leaf) {
+        try {
+            $obj = Get-Content -LiteralPath $p -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($prop in $obj.PSObject.Properties) {
+                if ($prop.Name -eq $NOTE_KEY) { continue }   # 说明键不是别名
+                $cfg[$prop.Name] = [string]$prop.Value
+            }
+        } catch { }
+    }
+    return $cfg
+}
+
+function Save-Targets($entry, $cfg) {
+    if ($entry.Dirs.Count -eq 0) { return $null }
+    $p = Join-Path $entry.Dirs[0] $CONFIG_NAME
+    if ($cfg.Count -eq 0) {
+        if (Test-Path -LiteralPath $p -PathType Leaf) { Remove-Item -LiteralPath $p -Force }
+        return $null
+    }
+    $out = [ordered]@{ $NOTE_KEY = $CONFIG_NOTE }
+    foreach ($k in $cfg.Keys) { $out[$k] = $cfg[$k] }
+    $json = $out | ConvertTo-Json -Depth 3
+    $enc = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    [System.IO.File]::WriteAllText($p, $json, $enc)
+    return $p
+}
+
+function Enable-DiskVars($entry) {
+    $changed = @()
+    $active = Get-ActiveUseNvram $entry
+    $targets = @()
+    if ($active.File) { $targets += $active.File }
+    elseif ($entry.Dirs.Count -gt 0) { $targets += (Join-Path $entry.Dirs[0] 'refind.conf') }
+    foreach ($f in $targets) {
+        if (-not (Test-Path -LiteralPath $f -PathType Leaf)) { continue }
+        $bak = "$f.bak"
+        if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $f -Destination $bak -Force }
+        $lines = @(Get-Content -LiteralPath $f)
+        $out = @(); $done = $false
+        foreach ($line in $lines) {
+            if ($line -match '^\s*use_nvram\s+') { $out += 'use_nvram false'; $done = $true }
+            else { $out += $line }
+        }
+        if (-not $done) { $out = @('use_nvram false') + $out }
+        $enc = New-Object System.Text.UTF8Encoding -ArgumentList $false
+        [System.IO.File]::WriteAllLines($f, $out, $enc)
+        $changed += "$f (备份 $bak)"
+    }
+    return $changed
+}
+
+function Set-NvramPrevious([string]$value) {
+    if (-not $EFI_VAR_API_OK) { return $false }
+    $bytes = [System.Text.Encoding]::Unicode.GetBytes($value) + [byte[]](0, 0)
+    return [RefindEfiVar]::SetVar('PreviousBoot', $EFIVAR_GUID, $bytes, 0x7)
+}
+
+function Get-NvramPrevious {
+    if (-not $EFI_VAR_API_OK) { return $null }
+    $bytes = [RefindEfiVar]::GetVar('PreviousBoot', $EFIVAR_GUID)
+    if ($null -eq $bytes) { return $null }
+    return ([System.Text.Encoding]::Unicode.GetString($bytes)).TrimEnd([char]0)
+}
+
+function Get-CurrentValue($entry) {
+    $c = Read-Previous $entry
+    if (-not $c[0]) { return '' }
+    return (($c[0] -split "`0", 2)[0]).Trim()
+}
+
+function Test-SubMatch([string]$cur, [string]$value) {
+    if (-not $cur -or -not $value) { return $false }
+    $a = $cur.ToLower(); $b = $value.ToLower()
+    return ($a.Contains($b) -or $b.Contains($a))
+}
+
+function Get-BraceDelta([string]$line) {
+    # 统计一行里未被注释/引号包裹的 { } 净差，用于跟踪 menuentry 块深度
+    $delta = 0
+    $quote = [char]0
+    for ($i = 0; $i -lt $line.Length; $i++) {
+        $c = $line[$i]
+        if ($quote -ne [char]0) {
+            if ($c -eq $quote) { $quote = [char]0 }
+            continue
+        }
+        if ($c -eq [char]34 -or $c -eq [char]39) { $quote = $c }
+        elseif ($c -eq [char]35) { break }          # # 注释
+        elseif ($c -eq [char]123) { $delta++ }       # {
+        elseif ($c -eq [char]125) { $delta-- }       # }
+    }
+    return $delta
+}
+
+function Get-MenuEntries($entry) {
+    # 按 rEFInd 真实显示顺序解析 menuentry，过滤 disabled
+    # 用大括号深度跟踪块边界：submenuentry 里的 } 不会提前关闭主块，
+    # 因此写在 submenuentry 之后的 disabled 也能被正确识别。
+    $order = New-Object System.Collections.ArrayList
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
+    $labels = @{}
+    $current = $null
+    $depth = 0
+    foreach ($item in (Get-ConfigLines $entry)) {
+        $line = $item.Line
+        if ($line -match '^\s*menuentry\s+["'']([^"'']+)["'']') {
+            $title = $Matches[1]
+            $key = $title.ToLower()
+            if ($seen.Contains($key)) { $current = $null; $depth = 0; continue }
+            [void]$seen.Add($key)
+            [void]$order.Add($key)
+            $labels[$key] = $title
+            $current = $key
+            $depth = Get-BraceDelta $line
+            $after = $line.Substring($line.IndexOf($title) + $title.Length)
+            if ($after -match '\bdisabled\b') {
+                [void]$seen.Remove($key); [void]$order.Remove($key); $current = $null; $depth = 0
+            }
+            continue
+        }
+        if ($null -ne $current) {
+            # 只有主块级(depth==1)的 disabled 才禁用整个 menuentry；
+            # submenuentry 内的 disabled 只禁用子项，不影响主项。
+            if ($depth -eq 1 -and $line -match '^\s*disabled\b') {
+                [void]$seen.Remove($current); [void]$order.Remove($current); $current = $null; $depth = 0
+                continue
+            }
+            $depth += (Get-BraceDelta $line)
+            if ($depth -le 0) { $current = $null; $depth = 0 }
+        }
+    }
+    # 并入捕获记录（只并配置里没有的标题）
+    $cfg = Load-Targets $entry
+    foreach ($k in $cfg.Keys) {
+        $v = (($cfg[$k] -split "`0", 2)[0]).Trim()
+        if (-not $v) { continue }
+        $key = $v.ToLower()
+        if ($seen.Contains($key)) { continue }
+        [void]$seen.Add($key); [void]$order.Add($key)
+        $labels[$key] = "$k → $v"
+    }
+    # 当前项若不在列表里（rEFInd 自动扫描出的系统），补到最前并默认高亮
+    $cur = Get-CurrentValue $entry
+    $items = New-Object System.Collections.ArrayList
+    if ($cur -and -not @($order | Where-Object { Test-SubMatch $cur $labels[$_] }).Count) {
+        [void]$items.Add([pscustomobject]@{ Value = $cur; Label = "（当前）$cur"; IsCurrent = $true; Source = 'current' })
+    }
+    foreach ($key in $order) {
+        [void]$items.Add([pscustomobject]@{ Value = $labels[$key]; Label = $labels[$key]; IsCurrent = (Test-SubMatch $cur $labels[$key]); Source = 'list' })
+    }
+    return $items
+}
+
+function Normal-Numbers([int]$count) {
+    $nums = New-Object System.Collections.ArrayList
+    $n = 1
+    while ($nums.Count -lt $count) {
+        if ($n % 10 -ne 0) { [void]$nums.Add($n) }
+        $n++
+    }
+    return $nums
+}
+
+function Invoke-Set($entries, [string]$target) {
+    $target = ($target -split "`0", 2)[0].Trim()
+    if (-not $target) { throw '错误：目标为空' }
+    $total = 0
+    foreach ($e in $entries) {
+        if (Detect-UseNvram $e) {
+            Write-Host '  警告：use_nvram 未设为 false，同时尝试写 NVRAM…'
+            [void](Set-NvramPrevious $target)
+        }
+        $old = Read-Previous $e
+        $written = @(Write-Previous $e $target)
+        $total += $written.Count
+        Write-Host "磁盘 $($e.Disk): $(if ($null -eq $old[0]) { '(无)' } else { "'$($old[0])'" }) -> '$target'"
+        foreach ($p in $written) { Write-Host "  写入 $p" }
+        $verify = Read-Previous $e
+        $effective = if ($verify[0]) { ($verify[0] -split "`0", 2)[0].Trim() } else { '(读不到)' }
+        Write-Host "  回读验证: $(if ($effective -eq $target) { '成功' } else { '失败' }) '$effective'"
+    }
+    Write-Host "完成，共写入 $total 个位置。下次启动进入 “$target”；之后 rEFInd 自动恢复“上次启动”习惯。"
+}
+
+function Show-Status($entries) {
+    if ($entries.Count -eq 0) { Write-Host '没有找到 rEFInd 安装。'; return }
+    foreach ($e in $entries) {
+        $cur = Get-CurrentValue $e
+        $active = Get-ActiveUseNvram $e
+        Write-Host "磁盘 $($e.Disk) 分区 $($e.Partition):"
+        Write-Host "  rEFInd 目录: $($e.Dirs -join ', ')"
+        Write-Host "  当前启动项: $(if ($cur) { "'$cur'" } else { '(无)' })"
+        Write-Host "  use_nvram 行: $(if ($active.Line) { $active.Line } else { '(未设置 => 内部默认 true)' })"
+        Write-Host "  存储方式: $(if ($active.Value) { 'NVRAM（可选项 5 改为磁盘文件）' } else { '磁盘 vars 文件' })"
+        $p = Join-Path $e.Dirs[0] $CONFIG_NAME
+        Write-Host "  自定义记录: $(if (Test-Path -LiteralPath $p) { $p } else { '(无)' })"
+    }
+    $nv = Get-NvramPrevious
+    if ($nv) { Write-Host "NVRAM 中的 PreviousBoot: '$nv'" }
+}
+
+function Show-ConfigList($entries) {
+    if ($entries.Count -eq 0) { Write-Host '没有找到 rEFInd 安装。'; return }
+    $cfg = Load-Targets $entries[0]
+    if ($cfg.Count -eq 0) { Write-Host '当前没有自定义记录。'; return }
+    $i = 0
+    foreach ($k in $cfg.Keys) {
+        $i++
+        Write-Host (" {0,2}) {1} = '{2}'" -f $i, $k, (($cfg[$k] -split "`0", 2)[0]).Trim())
+    }
+}
+
+function Invoke-Capture($entries, [string]$alias) {
+    if ($entries.Count -eq 0) { Write-Host '错误：没有找到 rEFInd 安装。'; return }
+    $cur = Get-CurrentValue $entries[0]
+    if (-not $cur) { Write-Host '错误：当前启动项为空，无法捕获。'; return }
+    $confKeys = @(Get-MenuEntries $entries[0] | Where-Object { $_.Source -eq 'list' } | ForEach-Object { $_.Value.ToLower() })
+    if ($cur.ToLower() -in $confKeys) { Write-Host '当前启动项已在配置里，主菜单可直接选，无需捕获。'; return }
+    $alias = $alias.Trim().ToLower()
+    if (-not $alias) { $alias = if ($cur.Split().Count -gt 0) { $cur.Split()[0].ToLower() } else { 'custom' } }
+    $cfg = Load-Targets $entries[0]
+    foreach ($k in @($cfg.Keys)) {
+        $v = (($cfg[$k] -split "`0", 2)[0]).Trim()
+        if ($k.ToLower() -eq $alias -or $v.ToLower() -eq $cur.ToLower()) { $cfg.Remove($k) }
+    }
+    $cfg[$alias] = $cur
+    $p = Save-Targets $entries[0] $cfg
+    Write-Host "已记录 $alias = '$cur'"
+    if ($p) { Write-Host "配置文件: $p" }
+}
+
+function Invoke-Delete($entries, [string]$sel) {
+    if ($entries.Count -eq 0) { Write-Host '错误：没有找到 rEFInd 安装。'; return }
+    $cfg = Load-Targets $entries[0]
+    if ($cfg.Count -eq 0) { Write-Host '当前没有自定义记录。'; return }
+    $keys = @($cfg.Keys)
+    $sel = $sel.Trim().ToLower()
+    if ($sel -eq 'all') {
+        [void](Save-Targets $entries[0] @{})
+        Write-Host '已清空全部记录。'
+    } elseif ($sel -match '^\d+$' -and [int]$sel -ge 1 -and [int]$sel -le $keys.Count) {
+        $k = $keys[[int]$sel - 1]
+        $cfg.Remove($k)
+        [void](Save-Targets $entries[0] $cfg)
+        Write-Host "已删除 $k"
+    } else {
+        Write-Host '无效选择。'
+    }
+}
+
+
+# ---------------- 供 GUI / 命令行调用的结构化子命令 ----------------
+# 无参数时进入原交互菜单，行为完全不变。
+# 子命令：app-list / app-set <编号> [--reboot=1] / app-status
+#        app-config-list / app-capture <别名> / app-delete <编号|all> / enable-disk-vars
+#        app-cleanup（显式卸载本工具创建的 EFI 分区盘符）
+
+function Get-EntriesOrReport {
+    $st = Get-EspState
+    $es = @($st.Entries)
+    if ($es.Count -eq 0) {
+        Write-Output 'ERR:没有找到 rEFInd 安装（ESP 上找不到 EFI\refind）。'
+        return $null
+    }
+    return $es
+}
+
+function Invoke-AppCommand([string]$cmd, [string[]]$rest) {
+    Clear-StaleMounts
+    $script:UnmountFailures = 0
+    try {
+    $name = $cmd.ToLower()
+    if ($name -eq 'app-cleanup') {
+        Remove-CurrentEspState
+        Write-Output '[完成] 已卸载本工具创建的 EFI 分区盘符。'
+        return
+    }
+    if ($name -eq 'app-list') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        $items = @(Get-MenuEntries $es[0])
+        $nums = @(Normal-Numbers $items.Count)
+        $tab = [char]9
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            $mark = '0'
+            if ($items[$i].IsCurrent) { $mark = '1' }
+            $line = '' + $nums[$i] + $tab + $items[$i].Label + $tab + $items[$i].Value + $tab + $mark
+            Write-Output $line
+        }
+        return
+    }
+    if ($name -eq 'app-set') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        if ($rest.Count -lt 1) { Write-Output 'ERR:无效编号'; return }
+        if ($rest[0] -notmatch '^\d+$') { Write-Output 'ERR:无效编号'; return }
+        $reboot = $false
+        foreach ($a in $rest) {
+            if ($a -eq '--reboot=1') { $reboot = $true }
+        }
+        $items = @(Get-MenuEntries $es[0])
+        $nums = @(Normal-Numbers $items.Count)
+        $v = [int]$rest[0]
+        $idx = $nums.IndexOf($v)
+        if ($idx -lt 0) { Write-Output 'ERR:编号不在列表'; return }
+        $target = $items[$idx].Value
+        Invoke-Set $es $target
+        $done = '[完成] 下次启动将进入：' + $target
+        Write-Output $done
+        if ($reboot) {
+            # 关键：Windows 下用 Add-PartitionAccessPath 分配的盘符会跨重启保留，
+            # 必须在调用 shutdown 之前卸载，否则下次开机仍留着 EFI 盘符。
+            Remove-CurrentEspState
+            if ($script:UnmountFailures -gt 0) {
+                Write-Output 'ERR:卸载 EFI 分区盘符失败，已取消重启（避免残留盘符进入下次启动）。'
+                return
+            }
+            Write-Output '>>> 已卸载 EFI 临时盘符，5 秒后重启…'
+            & shutdown.exe /r /t 5 /c "NextBoot: 切换下次启动系统"
+        }
+        return
+    }
+    if ($name -eq 'app-status') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        Show-Status $es
+        return
+    }
+    if ($name -eq 'app-config-list') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        $cfg = Load-Targets $es[0]
+        $tab = [char]9
+        $i = 0
+        foreach ($k in $cfg.Keys) {
+            $i++
+            $nul = [char]0
+            $val = (($cfg[$k] -split $nul, 2)[0]).Trim()
+            $line = '' + $i + $tab + $k + $tab + $val
+            Write-Output $line
+        }
+        return
+    }
+    if ($name -eq 'app-capture') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        $alias = ''
+        if ($rest.Count -gt 0) { $alias = $rest[0] }
+        $cur = Get-CurrentValue $es[0]
+        if (-not $cur) { Write-Output 'ERR:当前启动项为空，无法捕获'; return }
+        $confTitles = @(Get-MenuEntries $es[0] | Where-Object { $_.Source -eq 'list' } | ForEach-Object { $_.Value.ToLower() })
+        if ($cur.ToLower() -in $confTitles) {
+            Write-Output '[跳过] 当前启动项已在配置里，主菜单可直接选，无需捕获。'
+            return
+        }
+        Invoke-Capture $es $alias
+        Write-Output '[完成] 已捕获当前启动项。'
+        return
+    }
+    if ($name -eq 'app-delete') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        $sel = ''
+        if ($rest.Count -gt 0) { $sel = $rest[0] }
+        if (-not $sel) { Write-Output 'ERR:缺少选择'; return }
+        $before = @(Load-Targets $es[0]).Count
+        Invoke-Delete $es $sel
+        $after = @(Load-Targets $es[0]).Count
+        if ($before -eq $after -and $sel -ne 'all') { Write-Output 'ERR:无效选择'; return }
+        Write-Output '[完成] 删除操作已执行。'
+        return
+    }
+    if ($name -eq 'enable-disk-vars') {
+        $es = Get-EntriesOrReport
+        if ($null -eq $es) { return }
+        foreach ($c in @(Enable-DiskVars $es[0])) {
+            $line = '已修改 ' + $c
+            Write-Output $line
+        }
+        Write-Output '[完成] 已启用磁盘变量存储。'
+        return
+    }
+    $err = 'ERR:未知子命令 ' + $cmd
+    Write-Output $err
+    } finally {
+        # 任何子命令（成功、报错、提前 return）都不会留下 ESP 盘符
+        Remove-CurrentEspState
+    }
+}
+
+# 只有第一个参数是已知子命令时才走 API 模式，避免影响原交互菜单
+if ($args.Count -gt 0) {
+    $known = @('app-list','app-set','app-status','app-config-list','app-capture','app-delete','enable-disk-vars','app-cleanup')
+    if ($known -contains $args[0].ToLower()) {
+        Invoke-AppCommand $args[0] @($args | Select-Object -Skip 1)
+        exit 0
+    }
+}
+
+# ---------------- 主流程 ----------------
+Write-Host ''
+Write-Host '=== rEFInd 下次启动工具 (Windows) ==='
+Clear-StaleMounts
+$script:UnmountFailures = 0
+$state = Get-EspState
+$entries = @($state.Entries)
+if ($entries.Count -eq 0) {
+    Write-Host '没有找到 rEFInd 安装（ESP 上找不到 EFI\refind）。'
+} else {
+    try {
+        while ($true) {
+            $cur = Get-CurrentValue $entries[0]
+            Write-Host ''
+            Write-Host "当前启动项: $(if ($cur) { $cur } else { '(无)' })"
+            $items = @(Get-MenuEntries $entries[0])
+            $nums = @(Normal-Numbers $items.Count)
+            Write-Host ''
+            Write-Host '下次启动进入:'
+            Write-Host '  编号) 系统                      编号×10) 设置并重启'
+            for ($i = 0; $i -lt $items.Count; $i++) {
+                $flag = if ($items[$i].IsCurrent) { '  <== 当前' } else { '' }
+                Write-Host ("  {0,2}) {1,-26} {2,4}) 重启进入{3}" -f $nums[$i], $items[$i].Label, ($nums[$i] * 10), $flag)
+            }
+            Write-Host '  m) 更多设置（捕获/查看/删除记录，启用磁盘变量）'
+            Write-Host '  0) 退出'
+            $choice = (Read-Host '请选择').Trim()
+            if ($choice -eq '0') { break }
+            if ($choice.ToLower() -eq 'm') {
+                while ($true) {
+                    Write-Host ''
+                    Write-Host '---------- 更多设置 ----------'
+                    Write-Host ' 1) 捕获当前启动项为自定义项'
+                    Write-Host ' 2) 查看当前状态'
+                    Write-Host ' 3) 查看自定义记录'
+                    Write-Host ' 4) 删除自定义记录'
+                    Write-Host ' 5) 启用磁盘变量存储 (use_nvram false)'
+                    Write-Host ' 0) 返回主菜单'
+                    $c2 = (Read-Host '请选择 [0-5]').Trim()
+                    if ($c2 -eq '0') { break }
+                    switch ($c2) {
+                        '1' {
+                            $name = Read-Host '给它取个名字（可留空，直接用标题）'
+                            Invoke-Capture $entries $name
+                        }
+                        '2' { Show-Status $entries }
+                        '3' { Show-ConfigList $entries }
+                        '4' {
+                            Show-ConfigList $entries
+                            $s = Read-Host '输入编号（或 all 全部删除，回车取消）'
+                            if ($s) { Invoke-Delete $entries $s }
+                        }
+                        '5' {
+                            foreach ($c in @(Enable-DiskVars $entries[0])) { Write-Host "已修改 $c" }
+                        }
+                        default { Write-Host '无效选择。' }
+                    }
+                }
+                continue
+            }
+            if ($choice -match '^\d+$') {
+                $v = [int]$choice
+                $restart = $false
+                if ($v % 10 -eq 0 -and ($nums -contains [int]($v / 10))) {
+                    $restart = $true; $num = [int]($v / 10)
+                } elseif ($nums -contains $v) {
+                    $num = $v
+                } else {
+                    Write-Host '无效选择。'; continue
+                }
+                $idx = $nums.IndexOf($num)
+                $target = $items[$idx].Value
+                Write-Host ''
+                Invoke-Set $entries $target
+                if ($restart) {
+                    Write-Host ''
+                    Remove-CurrentEspState
+                    if ($script:UnmountFailures -gt 0) {
+                        Write-Host '错误：卸载 EFI 分区盘符失败，已取消重启。'
+                        [void](Read-Host '按回车返回主菜单')
+                        continue
+                    }
+                    Write-Host '>>> 已卸载 EFI 临时盘符，5 秒后重启…'
+                    & shutdown.exe /r /t 5 /c "NextBoot: 切换下次启动系统"
+                    break
+                }
+                [void](Read-Host '按回车返回主菜单')
+            } else {
+                Write-Host '无效选择。'
+            }
+        }
+    } finally {
+        Remove-CurrentEspState
+    }
+}

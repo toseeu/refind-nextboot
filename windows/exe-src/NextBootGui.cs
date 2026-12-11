@@ -63,6 +63,9 @@ namespace NextBootGui
             }
             finally
             {
+                // 任何退出路径（关闭按钮、Alt+F4、异常）都再显式卸载一次。
+                // Windows 下临时分配的 ESP 盘符跨重启保留，绝不能留给下一次启动。
+                try { if (ps1Temp != null) RunPs1(ps1Temp, "app-cleanup"); } catch { }
                 try { if (ps1Temp != null) File.Delete(ps1Temp); } catch { }
             }
         }
@@ -222,7 +225,20 @@ namespace NextBootGui
             }
             string res = Program.RunPs1(ps1Path, "app-set", it.Num.ToString(), "--reboot=" + (reboot ? "1" : "0"));
             status.Text = "已设置：" + it.Value;
-            if (!reboot) ShowInfo("已设置下次启动进入：\n" + it.Value + "\n\n" + res.Trim(), "NextBoot");
+            if (reboot)
+            {
+                if (res.Contains("ERR:卸载"))
+                {
+                    ShowInfo("EFI 分区盘符卸载失败，已取消重启。请关闭占用该盘符的程序后重试。\n\n" + res.Trim(), "取消重启");
+                    status.Text = "卸载失败，已取消重启";
+                    return;
+                }
+                // app-set 内部已在 shutdown 之前卸载；这里再兜底一次，防止任何
+                // 路径把 EFI 分区盘符带进重启后的系统。
+                try { Program.RunPs1(ps1Path, "app-cleanup"); } catch { }
+                status.Text = "已设置并卸载 EFI 临时盘符，即将重启…";
+            }
+            else ShowInfo("已设置下次启动进入：\n" + it.Value + "\n\n" + res.Trim(), "NextBoot");
         }
 
         void DoCapture()

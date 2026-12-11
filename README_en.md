@@ -28,12 +28,32 @@ On a multi-boot machine with [rEFInd](https://www.rodsbooks.com/refind/), you us
 
 - rEFInd's “last booted entry” is the EFI variable `PreviousBoot` (GUID `36d08fa7-cf0b-42f5-8f14-68df73ed3740`).
 - With `use_nvram false`, it is actually the file `EFI/refind/vars/PreviousBoot` on the ESP (UTF-16LE + NUL terminator).
-- The tool only writes this file. Matching uses the same rule as rEFInd: case-insensitive substring.
+- The tool only writes this file. Matching follows rEFInd: `PreviousBoot` is the substring and the menu title is the container (case-insensitive), first match wins.
 - The menu is parsed from `refind.conf` **and its effective `include`** (includes are not recursive); disabled example entries are hidden.
+
+## What's New in v0.2.0 / v0.2.0 更新说明
+
+**English**
+
+- Injected titles now match rEFInd's real menu titles: `menuentry "opencore"` becomes `Boot opencore from <volume>`, or just `Boot opencore` when no `volume` is set. Short keywords no longer match auto-scanned entries by mistake.
+- `volume` accepts a label or a GUID; GUIDs are resolved to the partition name. An empty label falls back to `EFI System Partition` — never `NO NAME`, and never the raw GUID.
+- The candidate list contains only configured `menuentry` entries and captured custom entries; unrecorded auto-detected systems are no longer inserted.
+- The current entry is marked only with `← 当前` at the end of the row (first match wins), with no header hint and no misaligned reboot-number column.
+- Custom entries show only the name you chose — no full title, no special icon.
+- Windows only: temporary EFI drive letters are unmounted after each operation, before reboot and on exit; a failed unmount cancels the reboot.
+
+**简体中文**
+
+- 注入标题改为 rEFInd 真实标题：配置里的 `menuentry "opencore"` 写成 `Boot opencore from <卷名>`；没写 `volume` 就只写 `Boot opencore`，不再让短关键词误命中自动扫描项。
+- `volume` 支持卷名或 GUID：GUID 反查分区名；空卷标回退 `EFI System Partition`，不会写 `NO NAME`，也不会把 GUID 原文写进 `from`。
+- 候选列表只显示配置里的 `menuentry` 和已捕获的自定义项；未录入的自动扫描系统不会被塞进列表。
+- 当前启动项只在行尾标 `← 当前`，首次命中即停；删掉多余表头提示，重启编号列保持对齐。
+- 自定义项只显示你取的名字，不再追加完整标题，也不加任何特殊图标。
+- Windows 额外修复：EFI 临时盘符在操作结束、重启前和退出时都会卸载，卸载失败则取消重启。
 
 ## Features
 
-- Consistent interactive menu on all three platforms, with the current entry marked/highlighted.
+- Consistent interactive menu on all three platforms; the current entry is marked only by `← 当前` at the end of its row, and the list contains configured and captured entries only.
 - Numbers skip multiples of ten: `1–9, 11–19, 21...`. Enter **number × 10** to set and reboot immediately.
 - `m` opens more settings: capture the current entry, custom aliases, status, delete records, enable disk variables.
 - Auto-detected systems (not in the config) can be captured as aliases into `refind-nextboot-aliases.json`.
@@ -78,6 +98,8 @@ sudo python3 macos/refind-next.py
 - Or place `windows/refind-next.bat` and `windows/refind-next.ps1` in the same folder and double-click the bat (for tinkerers; edit logic without recompiling).
 
 > All three share the same ps1 logic and behave identically — only the interface differs. The GUI build has not been verified on a real Windows desktop yet; first try "set only" before using "set and reboot".
+
+> EFI drive letters are mounted only while an operation runs: non-rEFInd partitions are unmounted right after scanning, every command unmounts on exit, and rebooting explicitly unmounts before `shutdown`. Only mounts created by this tool are removed; leftovers can be cleared with `refind-next.ps1 app-cleanup`.
 
 > The ps1 must stay **UTF-8 with BOM + CRLF**, otherwise PowerShell 5.1 misreads Chinese text and breaks the syntax.
 

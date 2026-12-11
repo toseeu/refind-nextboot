@@ -1,0 +1,100 @@
+NextBoot for Linux 使用说明
+============================
+
+一、文件
+  refind-next-linux.sh   自提权启动脚本（终端里直接运行）
+  refind-next.py         核心逻辑，与 macOS/Windows 版保持同一套菜单与解析规则
+  install-linux.sh       安装器：复制程序并生成桌面启动项
+  Linux使用说明.txt      本文件
+
+二、从 macOS 把文件放进 Bazzite（macOS 读不了 Bazzite 分区时）
+  不用去读 Bazzite 的 Btrfs 分区，也不需要改 Bazzite 的只读系统。
+  最稳的办法是用双方都能读写的 ESP（FAT32）当中转，装到 home 后删掉中转副本。
+
+  在 macOS 上执行：
+      DEV=$(diskutil list | awk '/EFI System/{print $NF; exit}')
+      sudo diskutil mount "$DEV"
+      MP=$(diskutil info "$DEV" | awk -F': ' '/Mount Point/{print $2; exit}')
+      mkdir -p "$MP/EFI/NextBoot-linux"
+      cp -R <项目目录>/linux/. "$MP/EFI/NextBoot-linux/"
+      sudo diskutil unmount "$DEV"
+
+  重启进 Bazzite 后执行：
+      cd /boot/efi/EFI/NextBoot-linux
+      bash refind-next-linux.sh show
+      bash install-linux.sh
+      sudo rm -rf /boot/efi/EFI/NextBoot-linux   # 确认这里只是刚拷进来的中转副本后再删
+
+  FAT32 上可能没有可执行位，所以上面用 bash 显式调用；install-linux.sh 会把
+  正确权限的文件装到 ~/.local/share/nextboot/，以后从那里运行即可。
+
+  备选 A（SSH/SCP）：Bazzite 上 `sudo systemctl enable --now sshd`（若没装：
+  `sudo rpm-ostree install openssh-server && reboot`），查 `hostname -I`；
+  macOS 上 `scp -R <linux目录> <用户>@<IP>:~/NextBoot-linux`。
+  备选 B（U 盘）：macOS 把 U 盘格式化为 exFAT/FAT32，拷过去，Bazzite 挂载后运行。
+
+三、最快用法（不安装）
+  在 linux 目录里执行：
+      chmod +x refind-next-linux.sh install-linux.sh
+      ./refind-next-linux.sh
+
+  脚本会自己用 sudo 提权；没有 sudo 时可改用：
+      NEXTBOOT_USE_PKEXEC=1 ./refind-next-linux.sh
+
+  也可以直接：
+      sudo python3 refind-next.py
+
+四、安装成桌面启动项（可双击）
+  ./install-linux.sh
+
+  它会：
+    1) 把程序复制到 ~/.local/share/nextboot/
+    2) 生成 ~/.local/share/applications/nextboot.desktop
+    3) 尽量创建 ~/.local/bin/nextboot 命令链接
+    4) 复制 assets/icon_48.png 作为图标
+
+  桌面项名为「NextBoot (rEFInd)」，勾选了「在终端中运行」，
+  所以 sudo/pkexec 的密码提示会正常出现。若不显示，请从终端运行：
+      ~/.local/bin/nextboot
+  或
+      ~/.local/share/nextboot/refind-next-linux.sh
+
+  卸载（手动）：
+      rm -rf ~/.local/share/nextboot
+      rm -f  ~/.local/share/applications/nextboot.desktop
+      rm -f  ~/.local/bin/nextboot
+  以上只删本工具安装的文件，不会碰 ESP 或 rEFInd 配置。
+
+五、交互菜单
+  启动后列出 rEFInd 配置里真实启用的启动项（含 include，禁用项已隐藏），
+  编号跳过 10 的倍数：1~9、11~19、21……
+    普通编号      只设置「下次启动」，之后 rEFInd 仍恢复“上次启动”习惯
+    编号×10       设置并立即重启（例如 1→10、11→110）
+    m             更多设置：捕获当前启动项、查看状态、改别名、删除记录、启用磁盘变量
+    0             退出
+
+六、命令行用法
+  ./refind-next-linux.sh show                   查看当前 PreviousBoot
+  ./refind-next-linux.sh list                   列出找到的 rEFInd 和自定义记录
+  ./refind-next-linux.sh set "Windows..."       把下次启动设为标题匹配的项
+  ./refind-next-linux.sh capture win            把当前启动项记为别名 win
+  ./refind-next-linux.sh enable-disk-vars       在生效配置里写入 use_nvram false
+
+七、ESP 怎么找
+  依次检查：
+    1) /boot/efi、/efi、/boot、/（兼容装在 /EFI/refind 的情况）
+    2) /proc/self/mountinfo 里已挂载的 FAT 分区
+    3) lsblk 标记为 EFI System Partition 的分区；未挂载时会临时挂载，退出时自动卸载
+  只读写 ESP 上 EFI/refind/vars/PreviousBoot，不再写根目录的 refind-vars/。
+
+八、自定义记录文件
+  EFI/refind/refind-nextboot-aliases.json
+  文件首行有 _note 说明，删除它只影响本工具的别名，不影响 rEFInd 启动。
+  没有捕获任何别名时，这个文件不会存在。
+
+九、已知限制
+  * 本工具走 rEFInd 的 use_nvram false 磁盘 vars 方案；若你的 refind.conf
+    仍是 use_nvram true，请执行 enable-disk-vars（会备份为 .bak）后再设置。
+  * Linux 端不直接改 NVRAM 变量，避免不同发行版 efivarfs 权限差异。
+  * 桌面双击行为依赖文件管理器是否允许运行桌面项；失败时请用终端方式。
+  * 与 macOS/Windows 版是同一逻辑的独立副本；后续修 bug 记得三端同步。
