@@ -53,6 +53,18 @@ jobs:
           python3 tests/test_macos_logic.py
           python3 tests/test_linux_logic.py
 
+  logic-windows:
+    name: Logic tests (Windows rules)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run v0.2.0 Windows logic tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test_windows_logic.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   powershell:
     name: PowerShell 5.1 parser
     runs-on: windows-latest
