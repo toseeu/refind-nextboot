@@ -39,6 +39,20 @@ jobs:
           set -e
           python3 -m py_compile macos/refind-next.py linux/refind-next.py
 
+  logic:
+    name: Logic tests (macOS + Linux rules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v4
+      - name: Run v0.2.0 logic tests
+        run: |
+          set -e
+          python3 tests/test_macos_logic.py
+          python3 tests/test_linux_logic.py
+
   powershell:
     name: PowerShell 5.1 parser
     runs-on: windows-latest

@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Linux 脚本 v0.2.0 逻辑测试：单向匹配、卷名回退、注入、候选、标记、对齐。
+
+所有 lsblk 调用都用 mock 数据替代，可在任意平台的 Python 3 上运行。
+"""
+import importlib.util
+import io
+import json
+import sys
+from contextlib import redirect_stdout
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location("nb_linux", ROOT / "linux" / "refind-next.py")
+nb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(nb)
+
+P = F = 0
+
+
+def check(name, got, want):
+    global P, F
+    if got == want:
+        P += 1
+    else:
+        F += 1
+        print("FAIL %-40s got=%r want=%r" % (name, got, want))
+
+
+AUTO = "Boot EFI\\OC\\OpenCore.efi from EFI System Partition"
+CUSTOM = "Boot EFI\\Microsoft\\Boot\\bootmgfw.efi from EFI System Partition"
+GUID = "F10D2B32-A0C1-4F8B-BE08-6A90F3BA073A"
+
+print("=== 1. _match_current 单向 ===")
+check("完整标题命中自身", nb._match_current(AUTO, AUTO), True)
+check("短标题不命中完整标题", nb._match_current("nope", AUTO), False)
+check("反向不成立", nb._match_current(AUTO, "opencore"), False)
+check("空值不命中", nb._match_current("", AUTO), False)
+
+print("=== 2. resolve_volume_label 四级回退 ===")
+fake_lsblk = {
+    "blockdevices": [
+        {"name": "nvme0n1p1", "partuuid": GUID.lower(), "uuid": None,
+         "label": "NO NAME", "partlabel": "EFI System Partition",
+         "fstype": "vfat", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"},
+        {"name": "nvme0n1p2", "partuuid": "11111111-1111-1111-1111-111111111111",
+         "label": "Macintosh HD", "partlabel": "", "fstype": "apfs", "parttype": ""},
+        {"name": "nvme0n1p3", "partuuid": "22222222-2222-2222-2222-222222222222",
+         "label": "", "partlabel": "Microsoft Basic Data", "fstype": "ntfs", "parttype": ""},
+    ]
+}
+nb.subprocess.check_output = lambda *a, **kw: json.dumps(fake_lsblk).encode()
+nb._VOL_LABEL_CACHE.clear()
+nb.resolve_volume_label(GUID)
+check("GUID→卷标占位符被跳过→分区名", nb.resolve_volume_label(GUID), "EFI System Partition")
+check("普通卷名原样", nb.resolve_volume_label("MyVolume"), "MyVolume")
+check("空值返回空", nb.resolve_volume_label(""), "")
+check("缓存命中一致", nb.resolve_volume_label(GUID.lower()), "EFI System Partition")
+
+print("=== 3. parse_menu_entries volume / label ===")
+conf = [
+    ("/x/refind.conf", 1, 'menuentry "opencore" {'),
+    ("/x/refind.conf", 2, '    volume "' + GUID + '"'),
+    ("/x/refind.conf", 3, '    loader /EFI/OC/OpenCore.efi'),
+    ("*", "", "}"),
+    ("/x/refind.conf", 5, 'menuentry "windows" {'),
+    ("/x/refind.conf", 6, '    volume "Windows"'),
+    ("/x/refind.conf", 7, '}'),
+    ("/x/refind.conf", 8, 'menuentry "no-vol" {'),
+    ("/x/refind.conf", 9, '}'),
+]
+nb.config_lines = lambda dirs: conf
+nb.load_config = lambda dirs: {"my-oc": CUSTOM}
+titles = nb.parse_menu_entries(["dirs"])
+check("配置项数量", len(titles), 4)
+check("GUID volume 解析为卷名", titles[0].get("vol"), "EFI System Partition")
+check("普通 volume 原样", titles[1].get("vol"), "Windows")
+check("无 volume 不产生 vol 键", "vol" in titles[2], False)
+check("自定义项 label 只有别名", titles[3]["label"], "my-oc")
+check("自定义项 value 保留完整标题", titles[3]["value"], CUSTOM)
+
+print("=== 4. menu_items 注入 / 候选 / 标记 ===")
+CUR = "Boot opencore from EFI System Partition"
+nb.current_value = lambda entries: CUR
+items, cur = nb.menu_items([("dev", "/mnt", ["dirs"])])
+check("候选只含配置+自定义", len(items), 4)
+check("配置 value 升级完整标题", items[0]["value"], "Boot opencore from EFI System Partition")
+check("无 volume 配置只加 Boot", items[2]["value"], "Boot no-vol")
+check("自定义 value 原样", items[3]["value"], CUSTOM)
+check("首个匹配项被标记", items[0].get("current"), True)
+check("其余项无标记", [t.get("current", False) for t in items[1:]], [False] * 3)
+nb.current_value = lambda entries: "Boot EFI\\unknown.efi from Other"
+items2, _ = nb.menu_items([("dev", "/mnt", ["dirs"])])
+check("未录入当前项不进候选", len(items2), 4)
+check("未录入时无当前标记", any(t.get("current", False) for t in items2), False)
+
+print("=== 5. item_tags / app_list ===")
+nb.current_value = lambda entries: CUR
+check("配置当前仅箭头", nb.item_tags({"source": "配置", "current": True}), nb.CURRENT_MARK)
+check("自定义非当前无标记", nb.item_tags({"source": "自定义"}), "")
+check("自定义当前仅箭头", nb.item_tags({"source": "自定义", "current": True}), nb.CURRENT_MARK)
+buf = io.StringIO()
+with redirect_stdout(buf):
+    nb.app_list([("dev", "/mnt", ["dirs"])])
+rows = [l.split("\t") for l in buf.getvalue().strip().split("\n")]
+check("app-list 当前项显示名带箭头", rows[0][1], "opencore" + nb.CURRENT_MARK)
+check("app-list 自定义显示名干净", rows[3][1], "my-oc")
+check("app-list 标记列正确", [r[3] for r in rows], ["1", "0", "0", "0"])
+check("显示名去箭头可反查", rows[0][1].replace(nb.CURRENT_MARK, ""), "opencore")
+
+print("=== 6. 交互菜单对齐 ===")
+tail1 = nb.item_tags({"label": "opencore", "current": True})
+tail2 = nb.item_tags({"label": "my-oc"})
+r1 = "  %2d) %-18s %3d) 重启进入%s" % (1, "opencore", 10, tail1)
+r2 = "  %2d) %-18s %3d) 重启进入%s" % (2, "my-oc", 20, tail2)
+check("重启列对齐", r1.index("重启进入"), r2.index("重启进入"))
+check("箭头在行尾", r1.endswith(nb.CURRENT_MARK), True)
+check("无自定义标记", "🔧" in r2, False)
+
+print("\n=== 结果: %d PASS, %d FAIL ===" % (P, F))
+sys.exit(1 if F else 0)
