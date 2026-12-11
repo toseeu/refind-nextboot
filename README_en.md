@@ -33,23 +33,29 @@ On a multi-boot machine with [rEFInd](https://www.rodsbooks.com/refind/), you us
 
 ## What's New in v0.2.0 / v0.2.0 更新说明
 
+Compared with v0.1.0, this release makes "boot next time" match the exact entry you picked in the menu, honors the `volume` field in your config, and adds a Windows graphical interface.
+
 **English**
 
-- Injected titles now match rEFInd's real menu titles: `menuentry "opencore"` becomes `Boot opencore from <volume>`, or just `Boot opencore` when no `volume` is set. Short keywords no longer match auto-scanned entries by mistake.
-- `volume` accepts a label or a GUID; GUIDs are resolved to the partition name. An empty label falls back to `EFI System Partition` — never `NO NAME`, and never the raw GUID.
-- The candidate list contains only configured `menuentry` entries and captured custom entries; unrecorded auto-detected systems are no longer inserted.
-- The current entry is marked only with `← 当前` at the end of the row (first match wins), with no header hint and no misaligned reboot-number column.
-- Custom entries show only the name you chose — no full title, no special icon.
-- Windows only: temporary EFI drive letters are unmounted after each operation, before reboot and on exit; a failed unmount cancels the reboot.
+- **Injection uses rEFInd's real menu titles.** The value written is the full title shown in the menu, `Boot <title> from <volume>` (for example `Boot opencore from EFI`), so each choice maps to exactly one menu entry.
+- **`volume` support.** A volume label in a `menuentry` is used directly; a GUID is resolved to its partition name; with no `volume`, no `from` clause is added; a nameless volume uses `EFI System Partition`.
+- **A focused candidate list.** The menu shows configured `menuentry` entries plus custom entries you captured in "More settings", with the current entry marked in place.
+- **The current entry is marked with a trailing `← 当前`**, always at the far right of the name so the reboot-number column stays aligned.
+- **Custom entries show only the name you chose.** The alias is the display name; the full title stays in the record for injection.
+- **New Windows GUI.** `NextBoot-GUI.exe` offers point-and-click selection; the original `NextBoot-Windows.exe` keyboard menu remains. The Windows version automatically unmounts the temporary EFI partition when it finishes.
+- Six assets instead of five (the new `NextBoot-GUI.exe`).
 
 **简体中文**
 
-- 注入标题改为 rEFInd 真实标题：配置里的 `menuentry "opencore"` 写成 `Boot opencore from <卷名>`；没写 `volume` 就只写 `Boot opencore`，不再让短关键词误命中自动扫描项。
-- `volume` 支持卷名或 GUID：GUID 反查分区名；空卷标回退 `EFI System Partition`，不会写 `NO NAME`，也不会把 GUID 原文写进 `from`。
-- 候选列表只显示配置里的 `menuentry` 和已捕获的自定义项；未录入的自动扫描系统不会被塞进列表。
-- 当前启动项只在行尾标 `← 当前`，首次命中即停；删掉多余表头提示，重启编号列保持对齐。
-- 自定义项只显示你取的名字，不再追加完整标题，也不加任何特殊图标。
-- Windows 额外修复：EFI 临时盘符在操作结束、重启前和退出时都会卸载，卸载失败则取消重启。
+相对 v0.1.0，这一版让「下次启动」精确对应到菜单上选中的那一项，配置里的 `volume` 开始生效，Windows 新增图形界面。
+
+- **按 rEFInd 真实菜单标题注入**：写入的是菜单上显示的完整标题 `Boot <标题> from <卷名>`（例如 `Boot opencore from EFI`），与菜单项一一对应；选择哪一项，下次就进入哪一项。
+- **支持 `volume` 字段**：`menuentry` 写了卷名，就按该卷名写入；写的是 GUID，会自动解析成对应分区名；没写 `volume`，标题里就不带 `from`；卷本身没有名字时，使用 `EFI System Partition`。
+- **候选列表聚焦配置与捕获项**：菜单列出配置中的 `menuentry` 和你在「更多设置」里捕获的自定义项，当前启动项就在其中标出。
+- **当前项标记在行尾 `← 当前`**：位置固定在名字最右侧，编号列保持整齐。
+- **自定义项只显示你取的名字**：别名直接作为显示名，完整标题保存在记录里用于注入。
+- **Windows 新增图形界面**：`NextBoot-GUI.exe` 支持鼠标点选，原有的 `NextBoot-Windows.exe` 键盘菜单版继续提供；Windows 版操作完成后会自动卸载临时挂载的 EFI 分区。
+- 附件从 5 个增加到 6 个（新增 `NextBoot-GUI.exe`）。
 
 ## Features
 
