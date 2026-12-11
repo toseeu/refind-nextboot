@@ -408,7 +408,7 @@ def parse_menu_entries(dirs):
 
 
 def _conf_titles(dirs):
-    """配置里真实启用的启动项标题（小写集合），用于判断别名是否冗余。"""
+    """配置里真实启用的启动项标题（小写集合）。判断当前项是否已录入请用 _conf_injected_titles。"""
     return {t["value"].lower() for t in parse_menu_entries(dirs) if t["source"] == "配置"}
 
 
@@ -429,7 +429,7 @@ def current_value(entries):
 
 
 def extract_volume(cur):
-    """从 rEFInd 写回的 PreviousBoot 完整标题里提取卷名（仅作信息展示/测试保留）。
+    """从 rEFInd 写回的 PreviousBoot 完整标题里提取卷名（信息展示用）。
     注意：注入时绝不用它——这个 from 卷名属于上次启动项所在的卷，未必是本次目标的卷。
     注入用的卷名只来自各 menuentry 自己写的 volume 行（见 _conf_injected_titles）。"""
     if not cur:
