@@ -364,6 +364,12 @@ function Get-CurrentValue($entry) {
 $script:VolLabelCache = @{}
 $REFIND_IGNORE_PART_NAMES = @('microsoft basic data', 'linux filesystem', 'apple hfs/hfs+')
 $FAKE_VOLUME_NAMES = @('', 'no name', 'untitled', 'unnamed', 'new volume')
+# GPT 分区类型 GUID → 分区名。rEFInd GetVolumeName() 在无卷标时回退到分区名。
+# 键统一为去花括号的大写形式，比较前对 GptType 做同样归一化。
+$script:GptTypeNames = @{
+    'C12A7328-F81F-11D2-BA4B-00A0C93EC93B' = 'EFI System Partition'
+    'E3C9E316-0B5C-4DB8-817D-F92DF00215AE' = 'Microsoft Reserved Partition'
+}
 
 function Test-Guid([string]$s) {
     if (-not $s) { return $false }
@@ -373,26 +379,51 @@ function Test-Guid([string]$s) {
 
 function Resolve-VolumeLabel([string]$v) {
     # 把 menuentry 的 volume 行转成 rEFInd 标题里 from 后面显示的卷名。
-    # GUID：反查分区名（EFI System Partition / Microsoft Reserved Partition），
-    # 再退到文件系统类型 + " volume"；绝不把 GUID 原文写进 from。
+    # volume 写 GUID 时（rEFInd 文档的 partition GUID），按 rEFInd GetVolumeName()
+    # 的顺序回退：卷标 → 分区名 → "<类型> volume"；绝不把 GUID 原文写进 from。
     $s = if ($null -eq $v) { '' } else { $v.Trim() }
+    if ($s.Length -ge 2 -and (($s.StartsWith('"') -and $s.EndsWith('"')) -or ($s.StartsWith("'") -and $s.EndsWith("'")))) {
+        $s = $s.Substring(1, $s.Length - 2).Trim()
+    }
     if (-not $s) { return '' }
     if (-not (Test-Guid $s)) { return $s }
     $key = $s.Trim('{', '}').ToUpper()
     if ($script:VolLabelCache.ContainsKey($key)) { return $script:VolLabelCache[$key] }
     $label = ''
     try {
-        $part = Get-Partition -ErrorAction Stop | Where-Object { $_.Guid -and $_.Guid.ToString().ToUpper() -eq $key } | Select-Object -First 1
+        # 1) GPT 分区 GUID（PARTUUID）。Get-Partition.Guid 可能带或不带花括号，
+        #    统一去掉花括号再比较，否则真机上手写 GUID 会匹配不上。
+        $parts = @(Get-Partition -ErrorAction Stop)
+        $part = $parts | Where-Object {
+            $_.Guid -and (([string]$_.Guid).Trim('{', '}').ToUpper()) -eq $key
+        } | Select-Object -First 1
+        # 2) 卷 GUID：Windows 的 Get-Volume.UniqueId 形如 \\?\Volume{GUID}。
+        #    有些机器/配置里这是唯一能对上的标识，作为第二路匹配。
+        $volByGuid = $null
+        if ($null -eq $part) {
+            foreach ($vv in @(Get-Volume -ErrorAction SilentlyContinue)) {
+                $uid = ([string]$vv.UniqueId).ToUpper()
+                if ($uid.Contains('{' + $key + '}') -or $uid.Trim('{', '}') -eq $key) {
+                    $volByGuid = $vv
+                    break
+                }
+            }
+        }
+        $vol = $null
         if ($null -ne $part) {
             $vol = Get-Volume -Partition $part -ErrorAction SilentlyContinue
-            $name = if ($null -ne $vol) { [string]$vol.FileSystemLabel } else { '' }
-            if ($name -and $FAKE_VOLUME_NAMES -notcontains $name.ToLower()) { $label = $name }
-            if (-not $label) {
-                $ptype = [string]$part.GptType
-                if ($ptype -eq '{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}') { $label = 'EFI System Partition' }
-                elseif ($ptype -eq '{E3C9E316-0B5C-4DB8-817D-F92DF00215AE}') { $label = 'Microsoft Reserved Partition' }
-            }
-            if (-not $label -and $null -ne $vol -and $vol.FileSystem) { $label = [string]$vol.FileSystem + ' volume' }
+        } elseif ($null -ne $volByGuid) {
+            $vol = $volByGuid
+        }
+        # rEFInd 回退顺序：文件系统卷标 → GPT 分区名 → "<类型> volume"。
+        $name = if ($null -ne $vol) { [string]$vol.FileSystemLabel } else { '' }
+        if ($name -and $FAKE_VOLUME_NAMES -notcontains $name.ToLower()) { $label = $name }
+        if (-not $label -and $null -ne $part) {
+            $ptype = ([string]$part.GptType).Trim('{', '}').ToUpper()
+            if ($script:GptTypeNames.ContainsKey($ptype)) { $label = $script:GptTypeNames[$ptype] }
+        }
+        if (-not $label -and $null -ne $vol -and $vol.FileSystem) {
+            $label = [string]$vol.FileSystem + ' volume'
         }
     } catch { $label = '' }
     $script:VolLabelCache[$key] = $label

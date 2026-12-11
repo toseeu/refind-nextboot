@@ -84,8 +84,13 @@ function Get-Partition {
 function Get-Volume {
     [CmdletBinding()]
     param($Partition)
-    if ($null -ne $script:MockVol) { return $script:MockVol }
-    return $null
+    if ($null -ne $Partition) {
+        if ($null -ne $script:MockVol) { return $script:MockVol }
+        return $null
+    }
+    # 无参调用用于按卷 GUID（UniqueId）反查
+    if ($null -ne $script:MockAllVols) { return $script:MockAllVols }
+    return @()
 }
 Check '非GUID直读卷名' (Resolve-VolumeLabel 'Windows') 'Windows'
 
@@ -110,6 +115,31 @@ Check '通用分区名→文件系统volume' (Resolve-VolumeLabel $guid) 'NTFS v
 $script:MockPart = $null
 $script:VolLabelCache = @{}
 Check '找不到分区→降级空串' (Resolve-VolumeLabel $guid) ''
+
+# 真机常见形态加固：手写 GUID 可能小写、GptType 可能不带花括号、
+# Get-Partition.Guid 可能带花括号、或只有卷 GUID(UniqueId) 能对上。
+$script:MockAllVols = $null
+$script:MockPart = [pscustomobject]@{ Guid = [guid]$guid; GptType = 'c12a7328-f81f-11d2-ba4b-00a0c93ec93b' }
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = ''; FileSystem = 'FAT32' }
+$script:VolLabelCache = @{}
+Check 'GptType无花括号+小写GUID→ESP' (Resolve-VolumeLabel $guid.ToLower()) 'EFI System Partition'
+
+$script:MockPart = [pscustomobject]@{ Guid = '{' + $guid + '}'; GptType = '{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}' }
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = ''; FileSystem = 'FAT32' }
+$script:VolLabelCache = @{}
+Check '分区Guid带花括号→ESP' (Resolve-VolumeLabel $guid) 'EFI System Partition'
+
+$script:MockPart = $null
+$script:MockVol = $null
+$script:MockAllVols = @([pscustomobject]@{ UniqueId = '\\?\Volume{' + $guid + '}'; FileSystemLabel = 'MyVol'; FileSystem = 'NTFS' })
+$script:VolLabelCache = @{}
+Check '卷GUID(UniqueId)反查' (Resolve-VolumeLabel $guid) 'MyVol'
+$script:MockAllVols = $null
+
+$script:MockPart = [pscustomobject]@{ Guid = [guid]$guid; GptType = '{C12A7328-F81F-11D2-BA4B-00A0C93EC93B}' }
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = ''; FileSystem = 'FAT32' }
+$script:VolLabelCache = @{}
+Check '带引号GUID入参→ESP' (Resolve-VolumeLabel "'$guid'") 'EFI System Partition'
 
 Write-Host '=== 5. Get-MenuEntries 候选与注入升级 ==='
 # mock 配置源、别名记录、当前值
