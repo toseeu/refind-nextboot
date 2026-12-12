@@ -110,6 +110,18 @@ GUI 版（NextBoot-GUI.exe）—— 鼠标操作，推荐普通用户
   3. exe 图标：v0.2.0 的两个 exe 编译时漏了图标参数，v0.2.1 已用
       /win32icon 把 assets/app.ico 的 6 个尺寸正式封装进两个 exe。
 
+  跨盘卷名（from 后面显示什么）：
+  menuentry 的 volume 写的是 GPT 分区 GUID 时，工具会把它还原成 rEFInd 菜单里
+  显示的卷名。如果该分区在 Windows 下没有盘符（例如 macOS 盘的 ESP），Windows
+  的卷管理接口看不到它，工具会直接读取物理磁盘的分区表（GPT）和该分区的 FAT
+  引导扇区拿到卷标（例如 EFI），与 rEFInd 显示同源。拿不到卷标且是 ESP 时显示
+  EFI System Partition；都不是则省略 from。整个过程不需要给分区分配盘符。
+
+  启动速度（位置缓存）：
+  工具第一次运行会找出 rEFInd 装在哪个 ESP，并把它的磁盘号、分区号记到用户目录，
+  以后每次操作只加载这一个分区，不再逐块磁盘扫描、逐个给 EFI 分区挂盘符。若记住的
+  位置失效（换盘、重装、抹掉分区），会自动退回全盘扫描并更新记录，不影响使用。
+
 【exe 是怎么造出来的】
   源码在 exe-src/NextBootGui.cs（GUI）与 exe-src/NextBoot.cs（命令行版），
   图标用 assets/app.ico，两个 exe 都必须带 /win32icon 参数，否则资源管理器里

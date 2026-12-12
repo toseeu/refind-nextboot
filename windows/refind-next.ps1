@@ -90,8 +90,35 @@ function Find-RefindDirs([string]$root) {
 # 临时挂载的盘符登记在用户目录，仅用于异常退出（崩溃/强杀）后的兜底清理。
 # 只清理这里登记过的路径，绝不碰用户自己挂载的盘符。
 $MOUNT_STATE_FILE = Join-Path $env:LOCALAPPDATA 'refind-nextboot\mount-state.json'
+# rEFInd 安装位置缓存：只记磁盘号 + 分区号（盘符是每次临时分配，不能记）。
+# GUI 每次点击都新起 powershell；若不缓存，每次都 Get-Partition 全盘扫描并把
+# 每个 ESP 挨个挂盘符/卸载，多盘机器上非常慢。命中缓存后只精确加载这几个分区。
+$REFIND_LOC_FILE = Join-Path $env:LOCALAPPDATA 'refind-nextboot\refind-location.json'
 $script:EspState = $null
 $script:UnmountFailures = 0
+
+function Load-RefindLocation {
+    $out = @()
+    if (-not $REFIND_LOC_FILE) { return $out }
+    if (-not (Test-Path -LiteralPath $REFIND_LOC_FILE -PathType Leaf)) { return $out }
+    try {
+        $obj = Get-Content -LiteralPath $REFIND_LOC_FILE -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($it in @($obj)) {
+            if ($null -eq $it.Disk -or $null -eq $it.Partition) { continue }
+            $out += [pscustomobject]@{ Disk = [int]$it.Disk; Partition = [int]$it.Partition }
+        }
+    } catch { }
+    return $out
+}
+
+function Save-RefindLocation($locs) {
+    if (-not $REFIND_LOC_FILE) { return }
+    $dir = Split-Path -Parent $REFIND_LOC_FILE
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    if (@($locs).Count -eq 0) { $json = '[]' } else { $json = @($locs) | ConvertTo-Json -Depth 3 -Compress }
+    $enc = New-Object System.Text.UTF8Encoding -ArgumentList $false
+    [System.IO.File]::WriteAllText($REFIND_LOC_FILE, $json, $enc)
+}
 
 function Load-MountState {
     $list = New-Object System.Collections.ArrayList
@@ -168,46 +195,76 @@ function Clear-StaleMounts {
     Remove-TempPaths $stale
 }
 
+# 把单个分区解析成 rEFInd entry：挂载（若无盘符）→ 扫 EFI\refind → 命中则保留盘符。
+# $removals 只在确实挂了临时盘符且最终命中 rEFInd 时才记录（供退出时卸载）。
+# 返回 $null 表示该分区没有 rEFInd；$added 未命中时这里就撤掉，绝不留给无关分区。
+function Resolve-RefindEntry($p, $removals) {
+    $paths = @()
+    $added = $null
+    if ($p.AccessPaths) { $paths = @($p.AccessPaths | Where-Object { $_ -match '^[A-Za-z]:\\' }) }
+    if ($paths.Count -eq 0) {
+        foreach ($letter in @('S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z')) {
+            $ap = "${letter}:\"
+            if (Test-Path -LiteralPath $ap) { continue }
+            try {
+                Add-PartitionAccessPath -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -AccessPath $ap -ErrorAction Stop
+                $paths = @($ap)
+                $added = [pscustomobject]@{ Disk = $p.DiskNumber; Part = $p.PartitionNumber; Path = $ap }
+                Register-TempPath $p.DiskNumber $p.PartitionNumber $ap
+                [void]$removals.Add($added)
+                break
+            } catch { }
+        }
+    }
+    if ($paths.Count -eq 0) { return $null }
+    $foundDirs = @()
+    $foundRoot = $null
+    foreach ($path in $paths) {
+        $root = $path
+        if (-not $root.EndsWith('\')) { $root += '\' }
+        if (-not (Test-Path -LiteralPath $root)) { continue }
+        $dirs = @(Find-RefindDirs $root)
+        if ($dirs.Count -gt 0) { $foundDirs = $dirs; $foundRoot = $root; break }
+    }
+    if ($foundDirs.Count -gt 0) {
+        return [pscustomobject]@{ Disk = $p.DiskNumber; Partition = $p.PartitionNumber; Root = $foundRoot; Dirs = $foundDirs }
+    }
+    if ($null -ne $added) {
+        # 非 rEFInd 分区：扫描完立即卸载，不让无关磁盘保持挂载
+        Remove-TempPaths @($added)
+        [void]$removals.Remove($added)
+    }
+    return $null
+}
+
 function Get-EspState {
     $entries = @()
     $removals = New-Object System.Collections.ArrayList
+
+    # 快路径：按缓存的 磁盘号+分区号 精确加载，只碰 rEFInd 所在的 ESP。
+    $cached = @(Load-RefindLocation)
+    foreach ($loc in $cached) {
+        $p = $null
+        try { $p = Get-Partition -DiskNumber $loc.Disk -PartitionNumber $loc.Partition -ErrorAction Stop } catch { }
+        if ($null -eq $p) { continue }
+        $e = Resolve-RefindEntry $p $removals
+        if ($null -ne $e) { $entries += $e }
+    }
+    if ($entries.Count -gt 0) {
+        $state = @{ Entries = $entries; Removals = @($removals) }
+        $script:EspState = $state
+        return $state
+    }
+
+    # 回退：无缓存或缓存失效（换盘/重装/首次运行），才全盘扫描并刷新缓存。
+    $removals = New-Object System.Collections.ArrayList
     $esps = @(Get-Partition -ErrorAction SilentlyContinue | Where-Object { $_.GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}' })
     foreach ($p in $esps) {
-        $paths = @()
-        $added = $null
-        if ($p.AccessPaths) { $paths = @($p.AccessPaths | Where-Object { $_ -match '^[A-Za-z]:\\' }) }
-        if ($paths.Count -eq 0) {
-            foreach ($letter in @('S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z')) {
-                $ap = "${letter}:\"
-                if (Test-Path -LiteralPath $ap) { continue }
-                try {
-                    Add-PartitionAccessPath -DiskNumber $p.DiskNumber -PartitionNumber $p.PartitionNumber -AccessPath $ap -ErrorAction Stop
-                    $paths = @($ap)
-                    $added = [pscustomobject]@{ Disk = $p.DiskNumber; Part = $p.PartitionNumber; Path = $ap }
-                    Register-TempPath $p.DiskNumber $p.PartitionNumber $ap
-                    [void]$removals.Add($added)
-                    break
-                } catch { }
-            }
-        }
-        if ($paths.Count -eq 0) { continue }
-        $foundDirs = @()
-        $foundRoot = $null
-        foreach ($path in $paths) {
-            $root = $path
-            if (-not $root.EndsWith('\')) { $root += '\' }
-            if (-not (Test-Path -LiteralPath $root)) { continue }
-            $dirs = @(Find-RefindDirs $root)
-            if ($dirs.Count -gt 0) { $foundDirs = $dirs; $foundRoot = $root; break }
-        }
-        if ($foundDirs.Count -gt 0) {
-            # rEFInd 所在分区：本次操作期间保留临时盘符
-            $entries += [pscustomobject]@{ Disk = $p.DiskNumber; Partition = $p.PartitionNumber; Root = $foundRoot; Dirs = $foundDirs }
-        } elseif ($null -ne $added) {
-            # 非 rEFInd 分区：扫描完立即卸载，不让无关磁盘保持挂载
-            Remove-TempPaths @($added)
-            [void]$removals.Remove($added)
-        }
+        $e = Resolve-RefindEntry $p $removals
+        if ($null -ne $e) { $entries += $e }
+    }
+    if ($entries.Count -gt 0) {
+        Save-RefindLocation @($entries | ForEach-Object { [pscustomobject]@{ Disk = $_.Disk; Partition = $_.Partition } })
     }
     $state = @{ Entries = $entries; Removals = @($removals) }
     $script:EspState = $state

@@ -86,9 +86,21 @@ Check '无volume' (New-InjectedTitle 'opencore' '') 'Boot opencore'
 
 Write-Host '=== 4. Resolve-VolumeLabel 四级回退 ==='
 # mock 掉反查分区的系统命令
+# 记录调用形态：exact:<disk>:<part> = 精确加载（快路径）；scan = 全盘扫描（回退）
+$script:GetPartitionCalls = New-Object System.Collections.ArrayList
 function Get-Partition {
     [CmdletBinding()]
-    param()
+    param([int]$DiskNumber, [int]$PartitionNumber)
+    if ($PSBoundParameters.ContainsKey('DiskNumber')) {
+        [void]$script:GetPartitionCalls.Add("exact:$DiskNumber`:$PartitionNumber")
+        if ($null -ne $script:MockEspPart -and
+            [int]$script:MockEspPart.DiskNumber -eq $DiskNumber -and
+            [int]$script:MockEspPart.PartitionNumber -eq $PartitionNumber) {
+            return @($script:MockEspPart)
+        }
+        return @()
+    }
+    [void]$script:GetPartitionCalls.Add('scan')
     if ($null -ne $script:MockPart) { return @($script:MockPart) }
     return @()
 }
@@ -320,6 +332,61 @@ $script:MockRawSectors = @{}
 $script:VolLabelCache = @{}
 Check '裸读无分区→空串' (Resolve-VolumeLabel $guid) ''
 $script:MockRawEnabled = $false
+
+Write-Host '=== 11. rEFInd 位置缓存：只加载目标 ESP，不全盘扫描 ==='
+# 结构性断言：快路径用 -DiskNumber/-PartitionNumber 精确加载，回退才全盘扫描
+$fnGetEsp = $text.IndexOf('function Get-EspState')
+$fnResolve = $text.IndexOf('function Resolve-RefindEntry')
+$getEspBody = $text.Substring($fnGetEsp)
+Check 'Get-EspState 存在' ($fnGetEsp -ge 0) $true
+Check 'Resolve-RefindEntry 公共函数存在' ($fnResolve -ge 0) $true
+Check '快路径用缓存加载' ($getEspBody.Contains('Get-Partition -DiskNumber $loc.Disk')) $true
+Check '回退路径全盘扫描' ($getEspBody.Contains('Get-Partition -ErrorAction SilentlyContinue')) $true
+Check '缓存命中即返回' ($getEspBody.IndexOf('if ($entries.Count -gt 0)') -lt $getEspBody.IndexOf('回退：无缓存')) $true
+Check '定位成功后写缓存' ($getEspBody.Contains('Save-RefindLocation')) $true
+
+# 搭建一个假的 rEFInd ESP 目录（真实文件系统，Find-RefindDirs 会命中 refind.conf）
+$testRoot = Join-Path ([System.IO.Path]::GetTempPath()) "nbt-loc-$PID"
+$refindDir = Join-Path $testRoot 'EFI\refind'
+New-Item -ItemType Directory -Path $refindDir -Force | Out-Null
+Set-Content -LiteralPath (Join-Path $refindDir 'refind.conf') -Value 'textonly' -Encoding UTF8
+# 缓存文件指向临时位置，别碰真实 LOCALAPPDATA
+$REFIND_LOC_FILE = Join-Path $testRoot 'refind-location.json'
+
+# 缓存读写往返
+Save-RefindLocation @([pscustomobject]@{ Disk = 7; Partition = 3 })
+$loadedLoc = @(Load-RefindLocation)
+Check '缓存往返Disk' $loadedLoc[0].Disk 7
+Check '缓存往返Partition' $loadedLoc[0].Partition 3
+
+# 场景A：缓存命中 → 精确加载，绝不触发 scan
+$script:MockEspPart = [pscustomobject]@{
+    DiskNumber = 7; PartitionNumber = 3
+    AccessPaths = @($testRoot)
+    GptType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+}
+$script:MockPart = $null
+$script:GetPartitionCalls.Clear()
+$stA = Get-EspState
+Check '命中:找到1个rEFInd' @($stA.Entries).Count 1
+Check '命中:走了精确加载' ($script:GetPartitionCalls -contains 'exact:7:3') $true
+Check '命中:未做全盘扫描' ($script:GetPartitionCalls -contains 'scan') $false
+Check '命中:只精确调用1次' @($script:GetPartitionCalls).Count 1
+
+# 场景B：缓存失效（换盘，精确查不到）→ 回退全盘扫描并刷新缓存
+$script:MockEspPart = $null
+$script:MockPart = [pscustomobject]@{
+    DiskNumber = 9; PartitionNumber = 1
+    AccessPaths = @($testRoot)
+    GptType = '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+}
+$script:GetPartitionCalls.Clear()
+$stB = Get-EspState
+Check '失效:回退仍找到rEFInd' @($stB.Entries).Count 1
+Check '失效:触发全盘扫描' ($script:GetPartitionCalls -contains 'scan') $true
+$locB = @(Load-RefindLocation)
+Check '失效:缓存已刷新为新分区' $locB[0].Partition 1
+Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
 
 Write-Host ''
 Write-Host ("=== 结果: {0} PASS, {1} FAIL ===" -f $script:P, $script:F)
