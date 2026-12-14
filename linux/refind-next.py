@@ -48,6 +48,19 @@ def _run(cmd, **kwargs):
     return subprocess.run(cmd, capture_output=True, text=True, **kwargs)
 
 
+def _iter_block_devices(devices):
+    """递归展开 lsblk -J 的树形结构，逐个产出所有设备（含 children 里的分区）。
+
+    lsblk -J 只要输出含 NAME 列（本脚本两处都含），默认就是树形：顶层是整块
+    磁盘，分区嵌在 children[] 里，磁盘本身的 PARTTYPE 为空。只遍历顶层会漏掉
+    所有分区。这个函数同时兼容树形和旧版/--list 的平铺输出。
+    """
+    for dev in devices or []:
+        yield dev
+        for child in _iter_block_devices(dev.get("children") or []):
+            yield child
+
+
 def _fat_mountpoints():
     """从 /proc/self/mountinfo 里找出已挂载的 FAT 分区挂载点。"""
     points = []
@@ -74,7 +87,8 @@ def _lsblk_esp_partitions():
     except Exception:
         return []
     out = []
-    for dev in data.get("blockdevices", []):
+    # 递归展开 children：lsblk -J 的分区嵌在磁盘的 children[] 里，不在顶层
+    for dev in _iter_block_devices(data.get("blockdevices", [])):
         name = dev.get("name") or ""
         ptype = (dev.get("parttype") or "").lower()
         mnt = dev.get("mountpoint") or ""
@@ -348,7 +362,8 @@ def resolve_volume_label(v):
             ["lsblk", "-J", "-o", "NAME,PARTUUID,UUID,LABEL,PARTLABEL,FSTYPE,PARTTYPE"],
             stderr=subprocess.DEVNULL)
         devices = json.loads(out.decode("utf-8", "replace")).get("blockdevices", [])
-        for dev in devices:
+        # 递归展开 children：GUID 对应分区在 lsblk 树里是 children 节点
+        for dev in _iter_block_devices(devices):
             if ((dev.get("partuuid") or "").upper() == key or
                     (dev.get("uuid") or "").upper() == key):
                 name = (dev.get("label") or "").strip()

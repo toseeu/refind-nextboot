@@ -117,5 +117,46 @@ check("重启列对齐", r1.index("重启进入"), r2.index("重启进入"))
 check("箭头在行尾", r1.endswith(nb.CURRENT_MARK), True)
 check("无自定义标记", "🔧" in r2, False)
 
+print("=== 7. lsblk 树形结构（真实输出）：分区嵌在 children ===")
+# 真实 lsblk -J 因含 NAME 列默认树形：顶层是整块磁盘(parttype 为空)，
+# 分区嵌在 children[]。修复前只遍历顶层 → 扫不到任何 ESP/GUID 分区。
+tree = {"blockdevices": [
+    {"name": "nvme0n1", "parttype": None, "mountpoint": None, "fstype": None,
+     "children": [
+         {"name": "nvme0n1p1", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+          "mountpoint": "", "fstype": "vfat", "partuuid": GUID.lower(), "uuid": None,
+          "label": "NO NAME", "partlabel": "EFI System Partition"},
+         {"name": "nvme0n1p2", "parttype": "", "mountpoint": "/", "fstype": "btrfs",
+          "partuuid": "aaaa1111-1111-1111-1111-111111111111", "uuid": None,
+          "label": "", "partlabel": ""},
+     ]},
+    {"name": "nvme1n1", "parttype": None, "mountpoint": None, "fstype": None,
+     "children": [
+         {"name": "nvme1n1p1", "parttype": "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+          "mountpoint": "/boot/efi", "fstype": "vfat",
+          "partuuid": "bbbb2222-2222-2222-2222-222222222222", "uuid": None,
+          "label": "EFI", "partlabel": ""},
+     ]},
+]}
+nb.subprocess.check_output = lambda *a, **kw: json.dumps(tree).encode()
+
+# 递归展开：2 块磁盘 + 3 个分区 = 5 个节点
+check("树形展开节点数", len(list(nb._iter_block_devices(tree["blockdevices"]))), 5)
+# 找 ESP：必须来自 children，不能是顶层磁盘
+esps = nb._lsblk_esp_partitions()
+esp_names = [e[0] for e in esps]
+check("树形找到2个ESP", len(esps), 2)
+check("树形ESP是分区不是磁盘", "nvme0n1" in esp_names, False)
+check("树形ESP含未挂载分区", "nvme0n1p1" in esp_names, True)
+check("树形ESP含已挂载分区", "nvme1n1p1" in esp_names, True)
+# GUID 反查：目标 GUID 在 children 里
+nb._VOL_LABEL_CACHE.clear()
+check("树形GUID反查卷名", nb.resolve_volume_label(GUID), "EFI System Partition")
+
+# 平铺兼容：旧版/--list 输出（顶层即分区）仍可用
+nb.subprocess.check_output = lambda *a, **kw: json.dumps(fake_lsblk).encode()
+nb._VOL_LABEL_CACHE.clear()
+check("平铺GUID反查仍有效", nb.resolve_volume_label(GUID), "EFI System Partition")
+
 print("\n=== 结果: %d PASS, %d FAIL ===" % (P, F))
 sys.exit(1 if F else 0)
