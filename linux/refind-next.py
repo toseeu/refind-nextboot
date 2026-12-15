@@ -431,12 +431,17 @@ def parse_menu_entries(dirs):
             # 兼容 menuentry "x" { disabled } 写在同一行的情况
             if re.search(r'\bdisabled\b', text[text.find(title) + len(title):], re.I):
                 current["_disabled"] = True
+                # 禁用项不占 seen：否则同名但大小写不同的正常项会被当成重复项跳过。
+                # 与 Windows Get-MenuEntries 的 seen.Remove 行为对齐。
+                seen.discard(title.lower())
             continue
         if current is not None:
             # 只有主块级（depth==1）的 disabled 才禁用整个 menuentry；
             # submenuentry 内的 disabled 只禁用那个子项，不影响主项。
             if depth == 1 and re.match(r'^\s*disabled\b', text, re.I):
                 current["_disabled"] = True
+                # 同上：禁用项释放 seen，避免连坐跳过同名正常项。
+                seen.discard(current["value"].lower())
                 current = None
                 depth = 0
                 continue

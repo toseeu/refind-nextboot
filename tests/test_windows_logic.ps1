@@ -208,6 +208,24 @@ $items3 = @(Get-MenuEntries $entry)
 Check '未录入当前项不进候选' $items3.Count 1
 Check '未录入当前项无标记' $items3[0].IsCurrent $false
 
+# 真机回归：同名（大小写不同）的禁用项不能连坐跳过正常项。
+# 真机 MyCONF.conf 里小写 "bazzite"(disabled) 与大写 "Bazzite"(带 submenuentry,启用) 并存。
+$script:MockConfLines = @(
+    [pscustomobject]@{ File = 'r'; Line = 'menuentry "bazzite" {' },
+    [pscustomobject]@{ File = 'r'; Line = '    disabled' },
+    [pscustomobject]@{ File = 'r'; Line = '}' },
+    [pscustomobject]@{ File = 'r'; Line = 'menuentry "Bazzite" {' },
+    [pscustomobject]@{ File = 'r'; Line = '    submenuentry "bazzite (Grub)" {' },
+    [pscustomobject]@{ File = 'r'; Line = '        loader \EFI\bazzite\shimx64.efi' },
+    [pscustomobject]@{ File = 'r'; Line = '    }' },
+    [pscustomobject]@{ File = 'r'; Line = '}' }
+)
+$script:MockTargets = @{}
+$script:MockCurrent = ''
+$itemsDup = @(Get-MenuEntries $entry)
+Check '禁用项不连坐:正常Bazzite被识别' $itemsDup.Count 1
+Check '禁用项不连坐:剩下的是Bazzite' $itemsDup[0].Label 'Bazzite'
+
 Write-Host '=== 7. Normal-Numbers 跳过10的倍数 ==='
 $nums = @(Normal-Numbers 12)
 Check '数量12' $nums.Count 12

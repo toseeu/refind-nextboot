@@ -158,5 +158,24 @@ nb.subprocess.check_output = lambda *a, **kw: json.dumps(fake_lsblk).encode()
 nb._VOL_LABEL_CACHE.clear()
 check("平铺GUID反查仍有效", nb.resolve_volume_label(GUID), "EFI System Partition")
 
+# 真机回归：同名（大小写不同）的禁用项不能连坐跳过正常项。
+# 真机 MyCONF.conf 里小写 "bazzite"(disabled) 与大写 "Bazzite"(带 submenuentry,启用) 并存。
+DUP_CONF = '''
+menuentry "bazzite" {
+    disabled
+}
+menuentry "Bazzite" {
+    volume F10D2B32-A0C1-4F8B-BE08-6A90F3BA073A
+    submenuentry "bazzite (Grub)" {
+        loader /EFI/bazzite/shimx64.efi
+    }
+}
+'''
+nb.config_lines = lambda dirs: [(None, i, ln) for i, ln in enumerate(DUP_CONF.strip().split("\n"))]
+nb.load_config = lambda dirs: {}
+nb._VOL_LABEL_CACHE.clear()
+dup = nb.parse_menu_entries(["/x/refind"])
+check("禁用项不连坐:正常Bazzite被识别", [t["value"] for t in dup], ["Bazzite"])
+
 print("\n=== 结果: %d PASS, %d FAIL ===" % (P, F))
 sys.exit(1 if F else 0)

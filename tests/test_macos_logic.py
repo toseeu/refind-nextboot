@@ -101,6 +101,26 @@ check("配置value是短标题", by_value["opencore"]["value"], "opencore")
 check("注入升级为完整标题", nb.injected_title("opencore", by_value["opencore"]["vol"]),
       "Boot opencore from EFI System Partition")
 
+# 真机回归：同名（大小写不同）的禁用项不能连坐跳过正常项。
+# 真机 MyCONF.conf 里小写 "bazzite"(disabled) 与大写 "Bazzite"(带 submenuentry,启用) 并存。
+DUP_CONF = '''
+menuentry "bazzite" {
+    disabled
+}
+menuentry "Bazzite" {
+    volume F10D2B32-A0C1-4F8B-BE08-6A90F3BA073A
+    submenuentry "bazzite (Grub)" {
+        loader \\EFI\\bazzite\\shimx64.efi
+    }
+}
+'''
+nb.config_lines = lambda dirs: [(None, i, ln) for i, ln in enumerate(DUP_CONF.strip().split("\n"))]
+nb.load_config = lambda dirs: {}
+nb._VOL_LABEL_CACHE.clear()
+dup = nb.parse_menu_entries(["/x/refind"])
+check("禁用项不连坐:正常Bazzite被识别", [t["value"] for t in dup], ["Bazzite"])
+check("禁用项本身被过滤", all(t["value"].lower() != "bazzite" or t["value"] == "Bazzite" for t in dup), True)
+
 print("=== 5. menu_items: 未录入当前项不进候选 ===")
 nb.parse_menu_entries = lambda dirs: [
     {"value": "WIN", "label": "WIN", "source": "配置", "vol": "Windows"},
