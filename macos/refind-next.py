@@ -338,12 +338,17 @@ def _brace_delta(text):
 
 
 def parse_menu_entries(dirs):
-    """从生效配置链里解析出 menuentry 标题（rEFInd 真实显示的启动项）。
-    只保留未禁用的项——默认 refind.conf 里大量 disabled 的示例项会被过滤，不显示。
-    同时并入 refind-nextboot-aliases.json 里的自定义别名。
-    返回 [{value, label, source}, ...]。"""
+    """从生效配置链里解析出 rEFInd 真实显示的 menuentry 启动项。
+
+    与 rEFInd 行为一致：只按 disabled 过滤（写了 disabled 的项一律无视），
+    不按标题名做去重。同名项按"完整注入标题"（标题 + 反查后的卷名）处理：
+    - 完整标题完全相同 → 只留排在最前的那个（rEFInd 遇相同标题只认前一个）；
+    - 同名但卷不同 → 都保留，显示名加 " (卷名)" 区分；
+    - 同名且其中一个 disabled → 禁用项被丢弃，剩下的按单项显示，不加卷名标注。
+    最后并入 refind-nextboot-aliases.json 的自定义别名，按完整标题去重。
+    返回 [{value, label, source}, ...]；配置项的 value 是短标题，注入时再升级。
+    """
     titles = []
-    seen = set()
     current = None
     depth = 0  # 当前 menuentry 块的大括号深度；submenuentry 的嵌套会增加它
     for f, lineno, text in config_lines(dirs):
@@ -351,29 +356,18 @@ def parse_menu_entries(dirs):
         m = re.match(r'^\s*menuentry\s+["\']([^"\']+)["\']', text, re.I)
         if m:
             title = m.group(1)
-            if title.lower() in seen:
-                current = None  # 重复项，不处理它的块内容
-                depth = 0
-                continue
-            seen.add(title.lower())
             current = {"value": title, "label": title, "source": "配置"}
             titles.append(current)
             depth = _brace_delta(text)
             # 兼容 menuentry "x" { disabled } 写在同一行的情况
             if re.search(r'\bdisabled\b', text[text.find(title) + len(title):], re.I):
                 current["_disabled"] = True
-                # 禁用项不占 seen：否则同名但大小写不同的正常项（配置里常见
-                # "bazzite"(禁用) 与 "Bazzite"(启用) 并存）会被当成重复项跳过。
-                # 与 Windows Get-MenuEntries 的 seen.Remove 行为对齐。
-                seen.discard(title.lower())
             continue
         if current is not None:
             # 只有主块级（depth==1）的 disabled 才禁用整个 menuentry；
             # submenuentry 内的 disabled 只禁用那个子项，不影响主项。
             if depth == 1 and re.match(r'^\s*disabled\b', text, re.I):
                 current["_disabled"] = True
-                # 同上：禁用项释放 seen，避免连坐跳过同名正常项。
-                seen.discard(current["value"].lower())
                 current = None
                 depth = 0
                 continue
@@ -393,23 +387,49 @@ def parse_menu_entries(dirs):
             if depth <= 0:
                 current = None
                 depth = 0
-    # 过滤掉禁用项
+
+    # 1) 只丢弃 disabled 项——全程不按标题名判断，杜绝"禁用项连坐同名正常项"。
     titles = [t for t in titles if not t.pop("_disabled", False)]
-    # 并入捕获记录：只并入"配置里没有"的标题（rEFInd 自动扫描识别的系统）。
-    # 配置里已有的启动项直接用真实标题 + 编号操作，不再追加别名显示——
-    # 否则每捕获一次就往同一项后面累一个 "（别名：xxx）"，越变越长。
+
+    # 2) 按完整注入标题去重：完全相同只留最前一个。
+    #    卷名已由 resolve_volume_label 反查，GUID 与直接写的同名卷在这里归一。
+    def full_key(t):
+        return injected_title(t["value"], t.get("vol", "")).lower()
+
+    seen_full = set()
+    kept = []
+    for t in titles:
+        k = full_key(t)
+        if k in seen_full:
+            continue
+        seen_full.add(k)
+        kept.append(t)
+    titles = kept
+
+    # 3) 同名（裸标题相同）且多项均启用 → 显示名加 " (卷名)" 区分；单项不加。
+    #    没写 volume 的那项保持裸标题，与有卷项自然区分。
+    name_count = {}
+    for t in titles:
+        k = t["value"].lower()
+        name_count[k] = name_count.get(k, 0) + 1
+    for t in titles:
+        vol = t.get("vol", "")
+        if name_count[t["value"].lower()] > 1 and vol:
+            t["label"] = "%s (%s)" % (t["value"], vol)
+
+    # 4) 并入捕获记录：自定义项的 value 已是完整标题串，按完整标题去重。
+    #    已有同名配置项（完整标题相同）时不再追加，避免重复显示同一启动项。
+    #    自定义项只显示用户取的名字，显示层不额外加任何自定义项标记。
     cfg = load_config(dirs)
     for alias, value in cfg.items():
         value = (value or "").split("\x00", 1)[0].strip()
         if not value:
             continue
-        if value.lower() in seen:
+        k = value.lower()
+        if k in seen_full:
             continue
-        seen.add(value.lower())
-        # 自定义项只显示用户取的名字，不再追加完整标题（太长，且用户已命名）。
-        # 完整标题仍在 value 供注入；显示层不额外加任何自定义项标记。
-        titles.append({"value": value, "label": alias,
-                       "source": "自定义"})
+        seen_full.add(k)
+        titles.append({"value": value, "label": alias, "source": "自定义"})
     return titles
 
 

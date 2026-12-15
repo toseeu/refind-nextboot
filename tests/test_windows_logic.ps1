@@ -226,6 +226,123 @@ $itemsDup = @(Get-MenuEntries $entry)
 Check '禁用项不连坐:正常Bazzite被识别' $itemsDup.Count 1
 Check '禁用项不连坐:剩下的是Bazzite' $itemsDup[0].Label 'Bazzite'
 
+Write-Host '=== 6b. 同名策略: disable 过滤 + 完整标题去重 + 卷名标注 ==='
+# 构造配置行 mock 的辅助函数：把 字符串数组 转成 Get-ConfigLines 期望的对象数组
+function Set-Conf([string[]]$lines) {
+    $script:MockConfLines = @($lines | ForEach-Object { [pscustomobject]@{ File = 'r'; Line = $_ } })
+}
+$script:MockTargets = @{}
+$script:MockCurrent = ''
+
+# 非 GUID 卷名原样返回：让 Resolve-VolumeLabel 的分区 mock 为空（走不到 GUID 分支）
+$script:MockPart = $null
+$script:VolLabelCache = @{}
+
+# 同名同卷（一个写 GUID、一个写名字，反查后都是 DiskA）→ 只留最前一个，不标注。
+# 让 GUID 反查成 DiskA：构造 partuuid 命中、FileSystemLabel=DiskA 的 mock。
+$script:MockPart = [pscustomobject]@{ Guid = [guid]$guid; GptType = '' }
+$script:MockVol = [pscustomobject]@{ FileSystemLabel = 'DiskA'; FileSystem = 'NTFS' }
+$script:VolLabelCache = @{}
+Set-Conf @(
+    'menuentry "MyLinux" {',
+    "    volume $guid",
+    '}',
+    'menuentry "MyLinux" {',
+    '    volume "DiskA"',
+    '}'
+)
+$r = @(Get-MenuEntries $entry)
+Check '同名同卷(GUID=名字):合并为1项' $r.Count 1
+Check '同名同卷:保留最前一个vol' $r[0].Value 'Boot MyLinux from DiskA'
+Check '同名同卷:label不标注' $r[0].Label 'MyLinux'
+
+# 同名不同卷 → 都保留，label 加 (卷名)
+$script:VolLabelCache = @{}
+Set-Conf @(
+    'menuentry "MyLinux" {',
+    '    volume "DiskA"',
+    '}',
+    'menuentry "MyLinux" {',
+    '    volume "DiskB"',
+    '}'
+)
+$r = @(Get-MenuEntries $entry)
+Check '同名不同卷:保留2项' $r.Count 2
+Check '同名不同卷:label带卷名A' $r[0].Label 'MyLinux (DiskA)'
+Check '同名不同卷:label带卷名B' $r[1].Label 'MyLinux (DiskB)'
+
+# 有卷 vs 没卷 → 非同卷 → 分开显示；没卷那项不加标注
+$script:VolLabelCache = @{}
+Set-Conf @(
+    'menuentry "MyLinux" {',
+    '    volume "DiskA"',
+    '}',
+    'menuentry "MyLinux" {',
+    '    loader /x',
+    '}'
+)
+$r = @(Get-MenuEntries $entry)
+Check '有卷vs无卷:分开为2项' $r.Count 2
+Check '有卷项标注卷名' $r[0].Label 'MyLinux (DiskA)'
+Check '无卷项不标注' $r[1].Label 'MyLinux'
+
+# 同名三项：中间 disabled → 只留两项（且禁用不影响其余两项）
+$script:VolLabelCache = @{}
+Set-Conf @(
+    'menuentry "MyLinux" {',
+    '    volume "DiskA"',
+    '}',
+    'menuentry "MyLinux" {',
+    '    volume "DiskB"',
+    '    disabled',
+    '}',
+    'menuentry "MyLinux" {',
+    '    volume "DiskC"',
+    '}'
+)
+$r = @(Get-MenuEntries $entry)
+Check '同名三项中间disabled:留2项' $r.Count 2
+Check '同名三项:禁用项卷名不出现' (($r | Where-Object { $_.Label -match 'DiskB' }).Count -eq 0) $true
+Check '同名三项:其余两项都标注' (($r | ForEach-Object { $_.Label }) -join '|') 'MyLinux (DiskA)|MyLinux (DiskC)'
+
+# 同名多项其中一个 disabled，剩下的恰好同卷 → 合并为1项且不加标注
+$script:VolLabelCache = @{}
+Set-Conf @(
+    'menuentry "MyLinux" {',
+    '    volume "DiskA"',
+    '}',
+    'menuentry "MyLinux" {',
+    '    volume "DiskA"',
+    '    disabled',
+    '}'
+)
+$r = @(Get-MenuEntries $entry)
+Check '同名一禁一同卷:合并为1项' $r.Count 1
+Check '同名一禁一同卷:不标注' $r[0].Label 'MyLinux'
+
+# 单项（非同名）即使有卷也不标注
+$script:VolLabelCache = @{}
+Set-Conf @(
+    'menuentry "MyLinux" {',
+    '    volume "DiskA"',
+    '}'
+)
+$r = @(Get-MenuEntries $entry)
+Check '单项有卷不标注' $r[0].Label 'MyLinux'
+
+# 自定义项 value 与配置项完整标题相同 → 合并；显示配置项 label
+$script:VolLabelCache = @{}
+$script:MockTargets = @{ 'alias1' = 'Boot MyLinux from DiskA' }
+Set-Conf @(
+    'menuentry "MyLinux" {',
+    '    volume "DiskA"',
+    '}'
+)
+$r = @(Get-MenuEntries $entry)
+Check '别名完整标题撞配置项:合并为1项' $r.Count 1
+Check '别名撞同标题:显示配置项label' $r[0].Label 'MyLinux'
+$script:MockTargets = @{}
+
 Write-Host '=== 7. Normal-Numbers 跳过10的倍数 ==='
 $nums = @(Normal-Numbers 12)
 Check '数量12' $nums.Count 12

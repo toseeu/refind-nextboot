@@ -23,15 +23,19 @@ for name in main-menu pre-note workflow; do
   /usr/bin/osacompile -o "$APP/Contents/Resources/$name.scpt" "$SRC/$name.applescript"
 done
 
-echo "== 3/5 放入 Python 核心与图标 =="
+echo "== 3/5 放入 Python 核心、原生对话框与图标 =="
 cp "$ROOT/refind-next.py" "$APP/Contents/Resources/refind-next.py"
 cp "$REPO/assets/app.icns" "$APP/Contents/Resources/app.icns"
+# 原生重启确认对话框（带真复选框）；依赖 macOS 自带 swiftc
+/usr/bin/xcrun swiftc "$SRC/NextBootDialog.swift" -o "$APP/Contents/Resources/NextBootDialog"
+chmod 755 "$APP/Contents/Resources/NextBootDialog"
 
 echo "== 4/5 校验产物 =="
 [ -x "$APP/Contents/MacOS/launch" ]
 [ -f "$APP/Contents/Resources/workflow.scpt" ]
 [ -f "$APP/Contents/Resources/refind-next.py" ]
 [ -f "$APP/Contents/Resources/app.icns" ]
+[ -x "$APP/Contents/Resources/NextBootDialog" ]
 echo "   App 组装完成: $APP"
 
 echo "== 5/5 打包 DMG =="

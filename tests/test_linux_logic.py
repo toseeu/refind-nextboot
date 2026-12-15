@@ -177,5 +177,114 @@ nb._VOL_LABEL_CACHE.clear()
 dup = nb.parse_menu_entries(["/x/refind"])
 check("禁用项不连坐:正常Bazzite被识别", [t["value"] for t in dup], ["Bazzite"])
 
+print("=== 7b. 同名策略: disable 过滤 + 完整标题去重 + 卷名标注 ===")
+
+
+def parse_conf(conf, cfg=None):
+    nb.config_lines = lambda dirs: [(None, i, ln) for i, ln in enumerate(conf.strip().split("\n"))]
+    nb.load_config = lambda dirs: cfg if cfg is not None else {}
+    nb._VOL_LABEL_CACHE.clear()
+    return nb.parse_menu_entries(["/x/refind"])
+
+
+_real_co = nb.subprocess.check_output
+# GUID 反查成 DiskA（label 字段）：一条写 GUID、一条写名字，反查后同卷
+guid_diska = {"blockdevices": [
+    {"name": "nvme0n1p9", "partuuid": GUID.lower(), "uuid": None,
+     "label": "DiskA", "partlabel": "", "fstype": "vfat", "parttype": ""},
+]}
+try:
+    nb.subprocess.check_output = lambda *a, **kw: json.dumps(guid_diska).encode()
+    # 同名同卷（一个写 GUID、一个写名字，反查后都是 DiskA）→ 只留最前一个，不标注
+    r = parse_conf('''
+menuentry "MyLinux" {
+    volume F10D2B32-A0C1-4F8B-BE08-6A90F3BA073A
+}
+menuentry "MyLinux" {
+    volume "DiskA"
+}
+''')
+    check("同名同卷(GUID=名字):合并为1项", len(r), 1)
+    check("同名同卷:保留最前一个vol", r[0].get("vol"), "DiskA")
+    check("同名同卷:label不标注", r[0]["label"], "MyLinux")
+
+    # 非 GUID 卷名原样返回（check_output 未被调用）
+    nb.subprocess.check_output = lambda *a, **kw: json.dumps({"blockdevices": []}).encode()
+    # 同名不同卷 → 都保留，label 加 (卷名)
+    r = parse_conf('''
+menuentry "MyLinux" {
+    volume "DiskA"
+}
+menuentry "MyLinux" {
+    volume "DiskB"
+}
+''')
+    check("同名不同卷:保留2项", len(r), 2)
+    check("同名不同卷:label带卷名A", r[0]["label"], "MyLinux (DiskA)")
+    check("同名不同卷:label带卷名B", r[1]["label"], "MyLinux (DiskB)")
+
+    # 有卷 vs 没卷 → 非同卷 → 分开显示；没卷那项不加标注
+    r = parse_conf('''
+menuentry "MyLinux" {
+    volume "DiskA"
+}
+menuentry "MyLinux" {
+    loader /x
+}
+''')
+    check("有卷vs无卷:分开为2项", len(r), 2)
+    check("有卷项标注卷名", [t["label"] for t in r], ["MyLinux (DiskA)", "MyLinux"])
+
+    # 同名三项：中间 disabled → 只留两项（且禁用不影响其余两项）
+    r = parse_conf('''
+menuentry "MyLinux" {
+    volume "DiskA"
+}
+menuentry "MyLinux" {
+    volume "DiskB"
+    disabled
+}
+menuentry "MyLinux" {
+    volume "DiskC"
+}
+''')
+    check("同名三项中间disabled:留2项", len(r), 2)
+    check("同名三项:禁用项卷名不出现", all("DiskB" not in t.get("label", "") for t in r), True)
+    check("同名三项:其余两项都标注", [t["label"] for t in r],
+          ["MyLinux (DiskA)", "MyLinux (DiskC)"])
+
+    # 同名多项其中一个 disabled，剩下的恰好同卷 → 合并为1项且不加标注
+    r = parse_conf('''
+menuentry "MyLinux" {
+    volume "DiskA"
+}
+menuentry "MyLinux" {
+    volume "DiskA"
+    disabled
+}
+''')
+    check("同名一禁一同卷:合并为1项", len(r), 1)
+    check("同名一禁一同卷:不标注", r[0]["label"], "MyLinux")
+
+    # 单项（非同名）即使有卷也不标注
+    r = parse_conf('''
+menuentry "MyLinux" {
+    volume "DiskA"
+}
+''')
+    check("单项有卷不标注", r[0]["label"], "MyLinux")
+
+    # 自定义项 value 与配置项完整标题相同 → 合并；显示配置项 label
+    r = parse_conf('''
+menuentry "MyLinux" {
+    volume "DiskA"
+}
+''', cfg={"alias1": "Boot MyLinux from DiskA"})
+    check("别名完整标题撞配置项:合并为1项", len(r), 1)
+    check("别名撞同标题:显示配置项label", r[0]["label"], "MyLinux")
+finally:
+    nb.subprocess.check_output = _real_co
+    nb._VOL_LABEL_CACHE.clear()
+
 print("\n=== 结果: %d PASS, %d FAIL ===" % (P, F))
 sys.exit(1 if F else 0)

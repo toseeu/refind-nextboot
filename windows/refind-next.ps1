@@ -685,73 +685,93 @@ function Get-BraceDelta([string]$line) {
 }
 
 function Get-MenuEntries($entry) {
-    # 按 rEFInd 真实显示顺序解析 menuentry，过滤 disabled
+    # 按 rEFInd 真实显示顺序解析 menuentry。
+    # 与 rEFInd 行为一致：只按 disabled 过滤（写了 disabled 的项一律无视），
+    # 不按标题名做去重。同名项按"完整注入标题"（标题 + 反查后的卷名）处理：
+    # - 完整标题完全相同 → 只留排在最前的那个（rEFInd 遇相同标题只认前一个）；
+    # - 同名但卷不同 → 都保留，显示名加 " (卷名)" 区分；
+    # - 同名且其中一个 disabled → 禁用项被丢弃，剩下的按单项显示，不加卷名标注。
     # 用大括号深度跟踪块边界：submenuentry 里的 } 不会提前关闭主块，
     # 因此写在 submenuentry 之后的 disabled 也能被正确识别。
-    $order = New-Object System.Collections.ArrayList
-    $seen = New-Object 'System.Collections.Generic.HashSet[string]'
-    $labels = @{}
-    $vols = @{}
-    $aliases = @{}
+    $parsed = New-Object System.Collections.ArrayList   # 每项 @{ Title; Vol; Disabled }
     $current = $null
     $depth = 0
     foreach ($item in (Get-ConfigLines $entry)) {
         $line = $item.Line
         if ($line -match '^\s*menuentry\s+["'']([^"'']+)["'']') {
             $title = $Matches[1]
-            $key = $title.ToLower()
-            if ($seen.Contains($key)) { $current = $null; $depth = 0; continue }
-            [void]$seen.Add($key)
-            [void]$order.Add($key)
-            $labels[$key] = $title
-            $current = $key
+            $current = @{ Title = $title; Vol = ''; Disabled = $false }
+            [void]$parsed.Add($current)
             $depth = Get-BraceDelta $line
             $after = $line.Substring($line.IndexOf($title) + $title.Length)
-            if ($after -match '\bdisabled\b') {
-                [void]$seen.Remove($key); [void]$order.Remove($key); $current = $null; $depth = 0
-            }
+            if ($after -match '\bdisabled\b') { $current.Disabled = $true }
             continue
         }
         if ($null -ne $current) {
             # 只有主块级(depth==1)的 disabled 才禁用整个 menuentry；
             # submenuentry 内的 disabled 只禁用子项，不影响主项。
-            if ($depth -eq 1 -and $line -match '^\s*disabled\b') {
-                [void]$seen.Remove($current); [void]$order.Remove($current); $current = $null; $depth = 0
-                continue
-            }
+            if ($depth -eq 1 -and $line -match '^\s*disabled\b') { $current.Disabled = $true }
             # 主块级的 volume 行决定 rEFInd 拼标题时 'from' 后面的卷名。
             # 没写 volume 就不写 from；写了 GUID 则反查分区名，不写 GUID 原文。
-            if ($depth -eq 1 -and $line -match '^\s*volume\s+(.+?)\s*$') {
+            if ($depth -eq 1 -and -not $current.Disabled -and $line -match '^\s*volume\s+(.+?)\s*$') {
                 $vm = $Matches[1].Trim()
                 if ($vm.Length -ge 2 -and (($vm.StartsWith('"') -and $vm.EndsWith('"')) -or ($vm.StartsWith("'") -and $vm.EndsWith("'")))) {
                     $vm = $vm.Substring(1, $vm.Length - 2)
                 }
-                $vols[$current] = Resolve-VolumeLabel $vm
+                $current.Vol = Resolve-VolumeLabel $vm
             }
             $depth += (Get-BraceDelta $line)
             if ($depth -le 0) { $current = $null; $depth = 0 }
         }
     }
-    # 并入捕获记录（只并配置里没有的标题）；显示名只留用户取的名字。
+
+    # 1) 只丢弃 disabled 项——全程不按标题名判断，杜绝"禁用项连坐同名正常项"。
+    $enabled = @($parsed | Where-Object { -not $_.Disabled })
+
+    # 2) 按完整注入标题去重（小写比较）：完全相同只留最前一个。
+    #    卷名已由 Resolve-VolumeLabel 反查，GUID 与直接写的同名卷在这里归一。
+    $seenFull = New-Object 'System.Collections.Generic.HashSet[string]'
+    $kept = New-Object System.Collections.ArrayList
+    foreach ($p in $enabled) {
+        $key = (New-InjectedTitle $p.Title $p.Vol).ToLower()
+        if ($seenFull.Contains($key)) { continue }
+        [void]$seenFull.Add($key)
+        [void]$kept.Add($p)
+    }
+
+    # 3) 同名（裸标题相同）且多项均启用 → 显示名加 " (卷名)" 区分；单项不加。
+    #    没写 volume 的那项保持裸标题，与有卷项自然区分。
+    $nameCount = @{}
+    foreach ($p in $kept) {
+        $k = $p.Title.ToLower()
+        if ($nameCount.ContainsKey($k)) { $nameCount[$k] = $nameCount[$k] + 1 } else { $nameCount[$k] = 1 }
+    }
+
+    # 4) 并入捕获记录：自定义项 value 已是完整标题串，按完整标题去重。
+    #    已有同名配置项（完整标题相同）时不再追加，避免重复显示同一启动项。
     $cfg = Load-Targets $entry
+    $customs = New-Object System.Collections.ArrayList
     foreach ($k in $cfg.Keys) {
         $v = (($cfg[$k] -split "`0", 2)[0]).Trim()
         if (-not $v) { continue }
         $key = $v.ToLower()
-        if ($seen.Contains($key)) { continue }
-        [void]$seen.Add($key); [void]$order.Add($key)
-        $labels[$key] = $v
-        $aliases[$key] = [string]$k
+        if ($seenFull.Contains($key)) { continue }
+        [void]$seenFull.Add($key)
+        [void]$customs.Add(@{ Alias = [string]$k; Value = $v })
     }
+
     $cur = Get-CurrentValue $entry
     $items = New-Object System.Collections.ArrayList
-    foreach ($key in $order) {
-        if ($aliases.ContainsKey($key)) {
-            $item = [pscustomobject]@{ Value = $labels[$key]; Label = $aliases[$key]; IsCurrent = $false; Source = 'custom' }
-        } else {
-            $vol = if ($vols.ContainsKey($key)) { $vols[$key] } else { '' }
-            $item = [pscustomobject]@{ Value = (New-InjectedTitle $labels[$key] $vol); Label = $labels[$key]; IsCurrent = $false; Source = 'list' }
+    foreach ($p in $kept) {
+        $label = $p.Title
+        if ($nameCount[$p.Title.ToLower()] -gt 1 -and $p.Vol) {
+            $label = $p.Title + ' (' + $p.Vol + ')'
         }
+        $item = [pscustomobject]@{ Value = (New-InjectedTitle $p.Title $p.Vol); Label = $label; IsCurrent = $false; Source = 'list' }
+        [void]$items.Add($item)
+    }
+    foreach ($c in $customs) {
+        $item = [pscustomobject]@{ Value = $c.Value; Label = $c.Alias; IsCurrent = $false; Source = 'custom' }
         [void]$items.Add($item)
     }
     # rEFInd 首次命中即停：只标记第一个匹配项；未录入的自动扫描项不进候选。

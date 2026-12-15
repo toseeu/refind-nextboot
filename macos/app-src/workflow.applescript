@@ -3,31 +3,37 @@
 -- pyPath 由 launch 把本 App 的 Resources 目录作为第 2 个参数传入，
 -- 因此 App 装在 /Applications 还是 ~/Applications 都能用，不写死安装位置。
 property pyBin : "/usr/bin/python3"
-global pyPath
+global pyPath, resPath
 
 on run argv
     -- launch 已先在普通权限下问过要做什么，这里已经提权，直接进对应流程
     set mode to "boot"
     if (count of argv) > 0 then set mode to item 1 of argv
+    -- 第 3 个参数是本机偏好里的复选框默认状态（0/1），由 launch 从偏好读出传入
+    set defaultBit to "0"
+    if (count of argv) > 2 then set defaultBit to item 3 of argv
     if (count of argv) > 1 then
-        set pyPath to (item 2 of argv) & "/refind-next.py"
+        set resPath to item 2 of argv
+        set pyPath to resPath & "/refind-next.py"
     else
         -- 兼容直接双击 workflow.scpt 的情况：从脚本自身位置推导
         set scriptPath to POSIX path of (path to me)
         if scriptPath ends with "/workflow.scpt" then
-            set pyPath to text 1 thru -((length of "/workflow.scpt") + 1) of scriptPath & "/refind-next.py"
+            set resPath to text 1 thru -((length of "/workflow.scpt") + 1) of scriptPath
+            set pyPath to resPath & "/refind-next.py"
         else
             error "无法确定 refind-next.py 的位置，请从 NextBoot.app 启动。"
         end if
     end if
     if mode is "more" then
         my moreSettings()
+        return "DONE"
     else
-        my chooseBoot()
+        return my chooseBoot(defaultBit)
     end if
 end run
 
-on chooseBoot()
+on chooseBoot(defaultBit)
     -- 1) 读取启动项：编号 / 显示名 / 真实标题 / 是否当前启动项
     set raw to do shell script pyBin & " " & quoted form of pyPath & " app-list"
     set labels to {}
@@ -78,20 +84,43 @@ on chooseBoot()
         end if
     end repeat
 
-    -- 3) 是否立即重启
-    set ans to display dialog "已选择：" & chosenLabel & return & return & "是否设置后立即重启？" ¬
-        buttons {"仅设置", "设置并重启"} default button "设置并重启" with icon note
-    set doReboot to (button returned of ans is "设置并重启")
+    -- 3) 原生对话框：两个按钮 + 按钮下方一行真复选框（一个对话框完成，不加步骤）
+    --    输出 "SET<TAB>0|1" / "REBOOT<TAB>0|1" / "CANCEL"
+    --    复选框只决定"本次重启是否重开窗口"，偏好由 launch 记录，不碰系统设置。
+    set decision to "SET"
+    set reopenBit to defaultBit
+    try
+        set dlgPath to resPath & "/NextBootDialog"
+        set ans to do shell script quoted form of dlgPath & " " & quoted form of chosenLabel & " " & quoted form of defaultBit
+        if ans is "CANCEL" then return "CANCEL"
+        set AppleScript's text item delimiters to tab
+        set dparts to text items of ans
+        set AppleScript's text item delimiters to ""
+        if (count of dparts) is 2 then
+            set decision to item 1 of dparts
+            set reopenBit to item 2 of dparts
+        end if
+    on error
+        -- 兜底：Swift 对话框不可用（环境/权限）时退回 AppleScript 按钮，
+        -- 保证"点了有反应"，绝不静默失败；此时沿用偏好里的勾选状态。
+        set ans to display dialog "已选择：" & chosenLabel & return & return & "是否设置后立即重启？" ¬
+            buttons {"仅设置", "设置并重启"} default button "设置并重启" with icon note
+        if button returned of ans is "仅设置" then set decision to "SET"
+        if button returned of ans is "设置并重启" then set decision to "REBOOT"
+        set reopenBit to defaultBit
+    end try
 
-    -- 4) 写入（+可选重启）
-    set rebit to "0"
-    if doReboot then set rebit to "1"
-    set out to do shell script pyBin & " " & quoted form of pyPath & " app-set " & quoted form of chosenNum & " --reboot=" & rebit
+    -- 4) 先写入，设置一定先落地；reboot=0 —— 重启交给 launch 在普通用户会话执行
+    --    （重启必须在用户会话里做 System Events 才能控制"是否重开窗口"，root 上下文做不到）
+    set out to do shell script pyBin & " " & quoted form of pyPath & " app-set " & quoted form of chosenNum & " --reboot=0"
 
-    if not doReboot then
+    if decision is "SET" then
         display dialog "已设置下次启动进入：" & chosenLabel & return & return & out buttons {"好"} default button 1
+        return "SET" & tab & reopenBit
+    else
+        -- 把决定回传给 launch：决策<TAB>勾选位。launch 负责存偏好 + 执行重启。
+        return "REBOOT" & tab & reopenBit
     end if
-    return false
 end chooseBoot
 
 on moreSettings()
