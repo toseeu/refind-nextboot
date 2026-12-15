@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+._*
+
+# Python
+__pycache__/
+*.py[cod]
+
+# 本工具运行时产生 / 诊断输出
+*.bak
+diag-output.txt
+*.log
+
+# 已弃用、仅本地保留的一体式 bat（请从仓库中排除）
+windows/NextBoot.bat
+
+# 构建临时目录
+/dist/
+/build/

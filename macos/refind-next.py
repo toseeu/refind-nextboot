@@ -29,6 +29,7 @@ import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -273,17 +274,183 @@ def _is_guid(s):
 # 注意：分区无卷标时 rEFInd 绝不会叫 "no name"，而是回退到 GPT 分区名
 #       （ESP 即 "EFI System Partition"，菜单里被宽度截断成 "efi system pr…"）。
 REFIND_IGNORE_PART_NAMES = {"microsoft basic data", "linux filesystem", "apple hfs/hfs+"}
-_FAKE_VOLUME_NAMES = {"", "no name", "untitled", "unnamed", "new volume"}
+_FAKE_VOLUME_NAMES = {"", "no name", "unnamed", "new volume"}
+# diskutil 对无法识别的文件系统（btrfs/ext4/xfs 等）会用 "Untitled"/"Untitled 3" 占位，
+# 这不是 GPT 分区名，绝不能当卷名用。精确匹配 "untitled" 不够，"Untitled 3" 会漏网。
+_FAKE_VOLUME_RE = re.compile(r"^untitled(?:\s+\d+)?$", re.I)
+
+
+def _is_fake_volume_name(name):
+    n = (name or "").strip().lower()
+    return n in _FAKE_VOLUME_NAMES or bool(_FAKE_VOLUME_RE.match(n))
+
+
+def _guid_to_gpt_bytes(guid):
+    """把标准 GUID 字符串转成 GPT 分区条目里的 16 字节（前 3 段小端序）。"""
+    h = guid.strip().replace("-", "").upper()
+    raw = bytes.fromhex(h)
+    # 标准 GUID: Data1(4) Data2(2) Data3(2) Data4(8)，前 3 段在 GPT 里按小端存
+    return (raw[0:4][::-1] + raw[4:6][::-1] + raw[6:8][::-1] + raw[8:16])
+
+
+# GPT 分区条目偏移：0x00 类型GUID、0x10 唯一GUID(PARTUUID)、0x20 起始LBA、0x38 分区名(72B UTF-16LE)
+_GPT_ENTRY_TYPE = 0x00
+_GPT_ENTRY_UNIQUE = 0x10
+_GPT_ENTRY_START_LBA = 0x20
+_GPT_ENTRY_NAME = 0x38
+
+
+def _open_whole_disk(whole_disk):
+    """打开整块裸设备供 GPT/FAT 读取；rdisk 优先，失败退回 disk。调用方负责关闭。"""
+    for dev in ("/dev/r" + whole_disk, "/dev/" + whole_disk):
+        try:
+            return open(dev, "rb"), dev
+        except OSError:
+            continue
+    return None, None
+
+
+def read_gpt_entry(guid, whole_disk=None):
+    """按 PARTUUID 从物理磁盘 GPT 表读分区条目，返回 dict:
+       { name, start_lba, type_guid(bytes) }；找不到/读不到返回 None。
+    这是 rEFInd 与 DiskGenius 同源的底层读取，仅提权上下文有效，异常一律吞掉。
+    """
+    key = guid.strip("{}").upper()
+    try:
+        if not whole_disk:
+            data = plistlib.loads(subprocess.check_output(
+                ["diskutil", "info", "-plist", key], stderr=subprocess.DEVNULL))
+            whole_disk = data.get("ParentWholeDisk") or ""
+        if not whole_disk or not re.fullmatch(r"disk\d+", whole_disk):
+            return None
+        target = _guid_to_gpt_bytes(key)
+        f, _dev = _open_whole_disk(whole_disk)
+        if f is None:
+            return None
+        with f:
+            f.seek(512)  # LBA1 = GPT header
+            header = f.read(92)
+            if len(header) < 92 or header[:8] != b"EFI PART":
+                return None
+            entries_lba = struct.unpack_from("<Q", header, 72)[0]
+            num_entries = struct.unpack_from("<I", header, 80)[0]
+            entry_size = struct.unpack_from("<I", header, 84)[0]
+            if entry_size < 128 or num_entries == 0:
+                return None
+            base = entries_lba * 512
+            for i in range(num_entries):
+                f.seek(base + i * entry_size)
+                ent = f.read(entry_size)
+                if len(ent) < 128:
+                    break
+                if ent[_GPT_ENTRY_UNIQUE:_GPT_ENTRY_UNIQUE + 16] != target:
+                    continue
+                name = ent[_GPT_ENTRY_NAME:_GPT_ENTRY_NAME + 72].decode(
+                    "utf-16-le", errors="ignore").split("\x00", 1)[0].strip()
+                start_lba = struct.unpack_from("<Q", ent, _GPT_ENTRY_START_LBA)[0]
+                type_guid = ent[_GPT_ENTRY_TYPE:_GPT_ENTRY_TYPE + 16]
+                return {"name": name, "start_lba": start_lba, "type_guid": type_guid}
+        return None
+    except Exception:
+        return None
+
+
+def gpt_part_name(guid, whole_disk=None):
+    """从 GPT 分区条目的 name 字段（UTF-16LE）读分区名。读不到返回 ""。"""
+    entry = read_gpt_entry(guid, whole_disk)
+    return entry["name"] if entry else ""
+
+
+def fat_label_from_bpb(bpb):
+    """从 512 字节 FAT 引导扇区解析卷标：0x2B 起 11 字节；校验 0x36/0x52 的 FAT 签名。
+    与 Windows Get-FatLabelFromBpb / rEFInd 读法一致。非 FAT 或空卷标返回 ""。
+    """
+    if not bpb or len(bpb) < 0x5A:
+        return ""
+    tag36 = bpb[0x36:0x3E].decode("ascii", errors="ignore").rstrip("\x00 ")
+    tag52 = bpb[0x52:0x5A].decode("ascii", errors="ignore").rstrip("\x00 ")
+    if not tag36.startswith(("FAT12", "FAT16")) and not tag52.startswith("FAT32"):
+        return ""
+    # 卷标 11 字节必须是可打印 ASCII（0x20~0x7E）。无卷标的 FAT32（如 ESP）这一带
+    # 存的是 BPB 其他字段，会出现 \x00\x02 之类控制字符——早先不校验就把它当名字，
+    # 覆盖了本该命中的 "EFI System Partition"，导致 ESP 项的卷名标注消失。
+    # 只要出现控制字符/<0x20/>0x7E 就判为无效卷标，让调用方回落到 IORegistryEntryName。
+    raw = bpb[0x2B:0x36]
+    if any(c < 0x20 or c > 0x7E for c in raw):
+        return ""
+    label = raw.decode("ascii").rstrip(" ").rstrip("\x00").strip()
+    if not label or label.upper() == "NO NAME":
+        return ""
+    return label
+
+
+def raw_fat_label(guid, whole_disk=None):
+    """越过 macOS 的分区类型识别，直接从 GPT 拿到分区起始 LBA，读该分区的 FAT
+    引导扇区卷标。仅提权上下文有效，读不到返回 ""。
+    """
+    entry = read_gpt_entry(guid, whole_disk)
+    if not entry or entry["start_lba"] <= 0:
+        return ""
+    return fat_label_from_bpb(_read_bpb(whole_disk or "", entry["start_lba"]))
+
+
+# ext2/3/4 superblock：位于分区起始 +1024 字节处；s_magic 在 superblock 内 0x38（0xEF53），
+# s_volume_name 在 0x78 共 16 字节（NUL 结尾的可见 ASCII）。Bazzite 的 xbootldr 分区
+# （类型 BC13C2FF）在 macOS/Windows 下都不能被系统识别文件系统，但它是 ext4，卷标存在
+# superblock 里——rEFInd 正是从这里读到 "bazzite_xboot"。
+_EXT_SB_OFFSET = 1024
+_EXT_SB_MAGIC_OFF = 0x38
+_EXT_SB_MAGIC = 0xEF53
+_EXT_SB_LABEL_OFF = 0x78
+_EXT_SB_LABEL_SIZE = 16
+
+
+def ext_label_from_superblock(sb):
+    """从 ext2/3/4 superblock（分区 +1024 起的 1024 字节）解析卷标。
+    校验 s_magic=0xEF53，s_volume_name 必须全为可打印 ASCII（0x20~0x7E），
+    空/控制字符/非 ext 返回 ""。与 Windows Get-ExtLabelFromSuperblock 保持一致。
+    """
+    if not sb or len(sb) < _EXT_SB_LABEL_OFF + _EXT_SB_LABEL_SIZE:
+        return ""
+    try:
+        if struct.unpack_from("<H", sb, _EXT_SB_MAGIC_OFF)[0] != _EXT_SB_MAGIC:
+            return ""
+    except Exception:
+        return ""
+    raw = sb[_EXT_SB_LABEL_OFF:_EXT_SB_LABEL_OFF + _EXT_SB_LABEL_SIZE]
+    name = raw.split(b"\x00", 1)[0]
+    if any(c < 0x20 or c > 0x7E for c in name):
+        return ""
+    label = name.decode("ascii").strip()
+    return label if label else ""
+
+
+def raw_ext_label(guid, whole_disk=None):
+    """越过系统文件系统识别，从 GPT 拿分区起始 LBA，读 ext2/3/4 superblock 卷标。
+    仅提权上下文有效，读不到返回 ""。
+    """
+    entry = read_gpt_entry(guid, whole_disk)
+    if not entry or entry["start_lba"] <= 0:
+        return ""
+    return ext_label_from_superblock(_read_ext_superblock(whole_disk or "", entry["start_lba"]))
+
+
+_GPT_CACHE = {}   # key=(guid, whole_disk) -> read_gpt_entry dict
 
 
 def resolve_volume_label(v):
     """把 menuentry volume 行的值转成 rEFInd 标题里 from 后面显示的卷名。
     - 普通卷名（非 GUID）：原样返回。
-    - GUID：rEFInd 拼 'Boot <标题> from <VolName>' 用的是该分区的卷名，不是 GUID 本身，
-      必须用 diskutil 反查并按 rEFInd 的回退顺序取值：卷标(VolumeName) → GPT 分区名
-      (IORegistryEntryName，排除通用名) → 文件系统类型(Content) 拼 "<类型> volume"。
-      卷标为空/NO NAME 时回退到分区名——ESP 会得到 "EFI System Partition"，
-      这正是 rEFInd 在无卷标 ESP 上显示的 VolName。全拿不到才返回空串降级为 'Boot <标题>'。
+    - GUID：按 rEFInd GetVolumeName() 的回退顺序取值：
+        FsName(卷标 VolumeName) → 裸读 FAT BPB 卷标 → 裸读 ext2/3/4 superblock 卷标
+        → PartName(GPT 分区名) → IORegistryEntryName → "<类型> volume"。
+
+      FAT/ext 卷标与 GPT 分区名都必须从物理磁盘裸读：btrfs/xbootldr(ext4) 等 macOS
+      不认的文件系统在 diskutil 里只得到 "Untitled N" 占位名，而 rEFInd 读文件系统头
+      或 GPT 得到真名——两者不一致会导致注入的完整标题匹配不上 rEFInd 菜单。
+      裸读仅在提权上下文有效，失败时走回退链。
+
+      全拿不到才返回空串，降级为 'Boot <标题>'（省略 from）。
     """
     s = (v or "").strip()
     if not s:
@@ -294,20 +461,48 @@ def resolve_volume_label(v):
     if key in _VOL_LABEL_CACHE:
         return _VOL_LABEL_CACHE[key]
     label = ""
+    data = None
     try:
         data = plistlib.loads(subprocess.check_output(
             ["diskutil", "info", "-plist", key], stderr=subprocess.DEVNULL))
-        # 第 1 级：文件系统卷标。排除 diskutil/ FAT 的空名占位值。
+        # 第 1 级：文件系统卷标（FsName，diskutil 可见部分）。排除空名与 Untitled N 占位名。
         name = (data.get("VolumeName") or "").strip()
-        if name.lower() not in _FAKE_VOLUME_NAMES:
+        if not _is_fake_volume_name(name):
             label = name
-        # 第 2 级：GPT 分区名（rEFInd 忽略列表里的通用名不用）。
-        if not label:
-            part = (data.get("IORegistryEntryName") or "").strip()
-            if part and part.lower() not in REFIND_IGNORE_PART_NAMES:
+
+        whole = (data.get("ParentWholeDisk") or "").strip()
+        entry = None
+        # 第 2 级：裸读 FAT 引导扇区卷标（FsName 的权威来源）。ESP 这类 FAT 分区在
+        #         diskutil 里可能是空名/NO NAME，但 rEFInd 直接读 BPB 拿到卷标。
+        # 第 2.5 级：裸读 ext2/3/4 superblock 卷标。Bazzite xbootldr（类型 BC13C2FF）
+        #         macOS/Windows 都不认文件系统，卷标只在 superblock +1024 的 s_volume_name
+        #         里（如 bazzite_xboot），rEFInd 正是从这里读的。
+        if not label and whole:
+            cache_key = (key, whole)
+            if cache_key not in _GPT_CACHE:
+                _GPT_CACHE[cache_key] = read_gpt_entry(key, whole)
+            entry = _GPT_CACHE[cache_key]
+            if entry:
+                fat_label = fat_label_from_bpb(_read_bpb(whole, entry["start_lba"]))
+                if fat_label:
+                    label = fat_label
+                if not label:
+                    ext_label = ext_label_from_superblock(
+                        _read_ext_superblock(whole, entry["start_lba"]))
+                    if ext_label:
+                        label = ext_label
+        # 第 3 级：GPT 分区名（PartName，UTF-16LE）。
+        if not label and entry:
+            part = (entry.get("name") or "").strip()
+            if part and part.lower() not in REFIND_IGNORE_PART_NAMES and not _is_fake_volume_name(part):
                 label = part
-        # 第 3 级：文件系统类型，模仿 rEFInd 的 "<类型> volume"。
-        if not label:
+        # 第 4 级：IORegistryEntryName（仅当它不是占位名/通用名时）。
+        if not label and data:
+            part = (data.get("IORegistryEntryName") or "").strip()
+            if part and part.lower() not in REFIND_IGNORE_PART_NAMES and not _is_fake_volume_name(part):
+                label = part
+        # 第 5 级：文件系统类型，模仿 rEFInd 的 "<类型> volume"。
+        if not label and data:
             fs = (data.get("FilesystemUserVisibleName") or data.get("Content") or "").strip()
             if fs:
                 label = fs + " volume"
@@ -315,6 +510,31 @@ def resolve_volume_label(v):
         label = ""
     _VOL_LABEL_CACHE[key] = label
     return label
+
+
+def _read_bpb(whole_disk, start_lba):
+    """读分区起始 LBA 的 512 字节引导扇区；失败返回 b""（异常吞掉）。"""
+    return _read_at(whole_disk, start_lba * 512, 512)
+
+
+def _read_ext_superblock(whole_disk, start_lba):
+    """读分区 +1024 处的 1024 字节 ext superblock；失败返回 b""（异常吞掉）。"""
+    return _read_at(whole_disk, start_lba * 512 + _EXT_SB_OFFSET, 1024)
+
+
+def _read_at(whole_disk, byte_offset, count):
+    """从整块裸设备的字节偏移读 count 字节；失败返回 b""（异常吞掉）。"""
+    if not whole_disk or byte_offset < 0:
+        return b""
+    try:
+        f, _dev = _open_whole_disk(whole_disk)
+        if f is None:
+            return b""
+        with f:
+            f.seek(byte_offset)
+            return f.read(count)
+    except Exception:
+        return b""
 
 
 def _brace_delta(text):

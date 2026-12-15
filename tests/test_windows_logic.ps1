@@ -431,6 +431,24 @@ $bpbNotFat = New-Object byte[] 512
 [Array]::Copy([Text.Encoding]::ASCII.GetBytes('EFI        '), 0, $bpbNotFat, 0x2B, 11)
 Check 'BPB非FAT签名→空串' (Get-FatLabelFromBpb $bpbNotFat) ''
 
+# ext2/3/4 superblock 卷标解析（magic 0xEF53@0x38, s_volume_name@0x78 共16字节）
+$extSb = New-Object byte[] 1024
+[Array]::Copy([BitConverter]::GetBytes([uint16]0xEF53), 0, $extSb, 0x38, 2)
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('bazzite_xboot'), 0, $extSb, 0x78, 13)
+Check 'ext superblock卷标=bazzite_xboot' (Get-ExtLabelFromSuperblock $extSb) 'bazzite_xboot'
+$extSbBadMagic = New-Object byte[] 1024
+[Array]::Copy([BitConverter]::GetBytes([uint16]0x1234), 0, $extSbBadMagic, 0x38, 2)
+[Array]::Copy([Text.Encoding]::ASCII.GetBytes('bazzite_xboot'), 0, $extSbBadMagic, 0x78, 13)
+Check '非ext magic→空串' (Get-ExtLabelFromSuperblock $extSbBadMagic) ''
+$extSbEmpty = New-Object byte[] 1024
+[Array]::Copy([BitConverter]::GetBytes([uint16]0xEF53), 0, $extSbEmpty, 0x38, 2)
+Check 'ext空卷标→空串' (Get-ExtLabelFromSuperblock $extSbEmpty) ''
+$extSbCtrl = New-Object byte[] 1024
+[Array]::Copy([BitConverter]::GetBytes([uint16]0xEF53), 0, $extSbCtrl, 0x38, 2)
+$extSbCtrl[0x78] = 2
+Check 'ext控制字符卷标→空串' (Get-ExtLabelFromSuperblock $extSbCtrl) ''
+Check 'ext太短→空串' (Get-ExtLabelFromSuperblock (New-Object byte[] 0x40)) ''
+
 # 装载构造扇区到 mock：PhysicalDrive0 的 GPT 头 / 分区表 / BPB
 $script:MockRawSectors = @{
     '\\.\PhysicalDrive0|512|92'      = $gptHdr92
@@ -461,6 +479,18 @@ $script:MockRawSectors['\\.\PhysicalDrive0|1024|16384'] = $gptTableNonEsp
 $script:MockRawSectors['\\.\PhysicalDrive0|1048576|512'] = $bpbEspEmpty
 $script:VolLabelCache = @{}
 Check '裸读无卷标非ESP→空串' (Resolve-VolumeLabel $guid) ''
+
+# xbootldr(ext4) 场景：BPB 非 FAT（全0），ext superblock 在 +1024 处含 bazzite_xboot。
+# startLba=2048 → BPB 偏移 1048576；ext sb 偏移 1048576+1024=1049600，读1024字节。
+$bpbNoFat = New-Object byte[] 512   # 全0：非 FAT 签名
+$script:MockRawSectors['\\.\PhysicalDrive0|1048576|512'] = $bpbNoFat
+$script:MockRawSectors['\\.\PhysicalDrive0|1049600|1024'] = $extSb
+$script:VolLabelCache = @{}
+Check '裸读ext4 xbootldr→bazzite_xboot' (Resolve-VolumeLabel $guid) 'bazzite_xboot'
+# 清掉 ext sb，回到空串（确保不是别处碰巧拿到）
+$script:MockRawSectors.Remove('\\.\PhysicalDrive0|1049600|1024')
+$script:VolLabelCache = @{}
+Check 'ext sb缺失→空串' (Resolve-VolumeLabel $guid) ''
 
 # 完全找不到分区 → 空串（脱机盘/裸读失败也不凭空猜卷名）
 $script:MockRawSectors = @{}

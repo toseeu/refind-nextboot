@@ -1,0 +1,69 @@
+#!/bin/bash
+# NextBoot.app 入口。
+# 1) 普通权限先弹主菜单（不读 EFI 文件，无需密码），用户选「设置下次启动」或「更多设置」。
+# 2) 用户确认后才提权：读 EFI 上的配置和 PreviousBoot 需要挂载 ESP，普通用户做不到，
+#    所以密码没法推迟到写入那一刻，但已经推迟到「点了具体功能之后」。
+# 3) 写入完成后，重启必须回到普通用户会话用 System Events 执行：只有在 GUI 会话里
+#    才能用 restart 参数控制「再次登录时是否重新打开窗口」，root 上下文做不到。
+export TMPDIR="$(getconf DARWIN_USER_TEMP_DIR)"
+unset DIRHELPER_USER_DIR_SUFFIX
+HERE="$(cd "$(dirname "$0")" && pwd)"
+RES="$HERE/../Resources"
+MENU="$RES/main-menu.scpt"
+SCPT="$RES/workflow.scpt"
+PREF="$HOME/Library/Application Support/NextBoot-test/reopen-windows"
+
+# 主菜单；用户点“取消”则直接退出，全程不会弹密码框
+CHOICE=$(/usr/bin/osascript "$MENU" 2>/dev/null) || exit 0
+case "$CHOICE" in
+  "设置下次启动") MODE=boot ;;
+  "更多设置")     MODE=more ;;
+  *)              exit 0 ;;
+esac
+
+# 本机复选框偏好（只记 app 自己的选择，不读写系统 TALLogoutSavesState）。
+# 默认 0 = 不重开窗口，贴合本机系统现状：用户系统一直是“不重开”，
+# 但旧的 shutdown -r now 会强制重开，导致每次只能“仅设置”再手动重启。
+BIT=0
+if [ -f "$PREF" ]; then
+  saved=$(tr -d '[:space:]' < "$PREF" 2>/dev/null)
+  case "$saved" in 0|1) BIT="$saved" ;; esac
+fi
+
+# 一次提权跑 workflow（root 上下文：写入设置 + 弹原生对话框）。密码框只弹一次。
+# workflow 的返回值（“决定<TAB>勾选位”）经 do shell script 回传，普通权限层据此重启。
+# 不接 stderr：避免 Python 报错污染机器可读的返回值。
+RESULT=$(/usr/bin/osascript -e "do shell script \"/usr/bin/osascript \" & quoted form of \"$SCPT\" & \" $MODE \" & quoted form of \"$RES\" & \" $BIT\" with administrator privileges" 2>/dev/null)
+
+# 解析：REBOOT<TAB>1 / SET<TAB>0 / CANCEL / DONE
+IFS=$'\t' read -r DECISION RBIT <<< "$RESULT"
+case "$DECISION" in
+  SET|REBOOT) ;;
+  *) RBIT="$BIT" ;;   # 非设置流程：保留原偏好，不覆盖
+esac
+
+# 记录本机偏好：仅在用户真正做了设置选择时保存，下次打开对话框沿用
+case "$DECISION" in
+  SET|REBOOT)
+    mkdir -p "$(dirname "$PREF")" 2>/dev/null
+    printf '%s' "$RBIT" > "$PREF" 2>/dev/null
+    ;;
+esac
+
+# 重启在普通用户会话执行（GUI session），System Events 才能控制窗口恢复行为
+if [ "$DECISION" = "REBOOT" ]; then
+  if [ "$RBIT" = "1" ]; then
+    # 勾选“重新打开窗口”：restart 省略参数 = 总是保存状态 = 重开窗口
+    /usr/bin/osascript -e 'tell application "System Events" to restart' >/dev/null 2>&1
+  else
+    # 不勾选：restart with state saving preference = 遵循系统偏好。
+    # 本机 TALLogoutSavesState=0（不重开），故重启后不重新打开窗口。
+    /usr/bin/osascript -e 'tell application "System Events" to restart with state saving preference' >/dev/null 2>&1
+  fi
+  RC=$?
+
+  if [ $RC -ne 0 ]; then
+    # 兜底如实提示：设置已落地，但自动重启未能执行。绝不静默、绝不白设置。
+    /usr/bin/osascript -e 'display dialog "下次启动设置已保存成功，但自动重启未能执行，请手动重启电脑使设置生效。" buttons {"好"} default button 1 with icon caution' >/dev/null 2>&1
+  fi
+fi

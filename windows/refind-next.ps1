@@ -544,8 +544,28 @@ function Get-FatLabelFromBpb([byte[]]$bpb) {
     return $label
 }
 
+# ext2/3/4 superblock：分区 +1024 处，s_magic@0x38=0xEF53，s_volume_name@0x78 共16字节。
+# Bazzite xbootldr(类型 BC13C2FF) 是 ext4、Windows 不认文件系统，卷标只在 superblock 里，
+# rEFInd 正是从这里读到 "bazzite_xboot"。纯函数可单测。
+function Get-ExtLabelFromSuperblock([byte[]]$sb) {
+    if ($null -eq $sb -or $sb.Length -lt 0x88) { return '' }
+    $magic = [BitConverter]::ToUInt16($sb, 0x38)
+    if ($magic -ne 0xEF53) { return '' }
+    $raw = New-Object byte[] 16
+    [Array]::Copy($sb, 0x78, $raw, 0, 16)
+    $name = ''
+    for ($i = 0; $i -lt 16; $i++) {
+        $c = $raw[$i]
+        if ($c -eq 0) { break }
+        if ($c -lt 0x20 -or $c -gt 0x7E) { return '' }  # 非可打印 ASCII -> 无效
+        $name += [char]$c
+    }
+    return $name.Trim()
+}
+
 function Get-RawFatLabel([string]$guid) {
-    # 遍历物理磁盘，从 GPT 找到 GUID 对应分区，读其 FAT 引导扇区卷标。
+    # 遍历物理磁盘，从 GPT 找到 GUID 对应分区，先读 FAT 引导扇区卷标；
+    # 非 FAT（如 ext4 xbootldr）再读 +1024 的 ext superblock 卷标。
     # 找不到返回空串，由调用方继续原有回退，不改变既有行为。
     if (-not (Test-Guid $guid)) { return '' }
     $target = Convert-GuidToGptBytes $guid
@@ -578,7 +598,13 @@ function Get-RawFatLabel([string]$guid) {
                 if ($null -eq $bpb) { continue }
                 $label = Get-FatLabelFromBpb $bpb
                 if ($label) { return $label }
-                # 分区存在但无 FAT 卷标：若是 ESP，rEFInd 回退到分区名 EFI System Partition
+                # 非 FAT：读 ext2/3/4 superblock（+1024）卷标，如 bazzite xbootldr 的 bazzite_xboot。
+                $sb = Invoke-RawDiskRead $dev ([long]($startLba * 512 + 1024)) 1024
+                if ($null -ne $sb) {
+                    $extLabel = Get-ExtLabelFromSuperblock $sb
+                    if ($extLabel) { return $extLabel }
+                }
+                # 分区存在但无 FAT/ext 卷标：若是 ESP，rEFInd 回退到分区名 EFI System Partition
                 if (Test-BytesEqual (Get-GptEntryTypeBytes $entry) $espType) { return 'EFI System Partition' }
                 return ''
             }

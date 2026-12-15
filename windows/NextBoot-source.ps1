@@ -362,18 +362,194 @@ function Test-Guid([string]$s) {
     return [regex]::IsMatch($v, '^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$')
 }
 
+# ---- 裸读物理磁盘：绕开 Windows 卷管理拿 FAT/ext 卷标 ----
+# 场景：menuentry 的 volume 写 GPT 分区 GUID，但该分区在 Windows 下没有盘符
+# （例如 macOS 盘的 ESP、bazzite 的 xbootldr），Get-Partition/Get-Volume 都拿不到卷标。
+# rEFInd 自己读 FAT 引导扇区或 ext superblock，这里读同一处，保证注入标题一致。
+# 惰性编译 P/Invoke，避免 app-list 等纯磁盘命令付出 C# 编译开销（GUI 卡顿教训）。
+$script:RAW_DISK_API_OK = $true
+$script:RawDiskApiReady = $false
+function Ensure-RawDiskApi {
+    if ($script:RawDiskApiReady) { return $script:RAW_DISK_API_OK }
+    $script:RawDiskApiReady = $true
+    try {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class RefindRawDisk {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern IntPtr CreateFile(string lpFileName, uint dwDesiredAccess, uint dwShareMode,
+        IntPtr lpSecurityAttributes, uint dwCreationDisposition, uint dwFlagsAndAttributes, IntPtr hTemplateFile);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead,
+        out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool SetFilePointerEx(IntPtr hFile, long liDistanceToMove,
+        out long lpNewFilePointer, uint dwMoveMethod);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+    public const uint GENERIC_READ = 0x80000000;
+    public const uint FILE_SHARE_READ = 0x00000001;
+    public const uint FILE_SHARE_WRITE = 0x00000002;
+    public const uint OPEN_EXISTING = 3;
+    public const long FILE_BEGIN = 0;
+    public static byte[] ReadAt(string device, long offset, uint count) {
+        IntPtr h = CreateFile(device, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
+        if (h == new IntPtr(-1) || h == IntPtr.Zero) return null;
+        try {
+            long np;
+            if (!SetFilePointerEx(h, offset, out np, FILE_BEGIN)) return null;
+            byte[] buf = new byte[count];
+            uint got;
+            if (!ReadFile(h, buf, count, out got, IntPtr.Zero)) return null;
+            if (got != count) return null;
+            return buf;
+        } finally { CloseHandle(h); }
+    }
+}
+'@
+    } catch {
+        $script:RAW_DISK_API_OK = $false
+    }
+    return $script:RAW_DISK_API_OK
+}
+
+function Invoke-RawDiskRead([string]$device, [long]$offset, [uint32]$count) {
+    $r = [RefindRawDisk]::ReadAt($device, $offset, $count)
+    if ($null -eq $r) { return $null }
+    return ,$r
+}
+
+function Convert-GuidToGptBytes([string]$guid) {
+    $h = $guid.Trim().Trim('{', '}').Replace('-', '').ToUpper()
+    if ($h.Length -ne 32) { return $null }
+    $b = New-Object byte[] 16
+    for ($i = 0; $i -lt 16; $i++) { $b[$i] = [Convert]::ToByte($h.Substring($i * 2, 2), 16) }
+    $out = New-Object byte[] 16
+    $out[0] = $b[3]; $out[1] = $b[2]; $out[2] = $b[1]; $out[3] = $b[0]
+    $out[4] = $b[5]; $out[5] = $b[4]
+    $out[6] = $b[7]; $out[7] = $b[6]
+    for ($i = 8; $i -lt 16; $i++) { $out[$i] = $b[$i] }
+    return ,$out
+}
+
+function Test-BytesEqual([byte[]]$a, [byte[]]$b) {
+    if ($null -eq $a -or $null -eq $b -or $a.Length -ne $b.Length) { return $false }
+    for ($i = 0; $i -lt $a.Length; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }
+    return $true
+}
+
+function Get-GptEntryGuidBytes([byte[]]$entry) {
+    if ($null -eq $entry -or $entry.Length -lt 0x20) { return $null }
+    $b = New-Object byte[] 16
+    [Array]::Copy($entry, 0x10, $b, 0, 16)
+    return ,$b
+}
+function Get-GptEntryTypeBytes([byte[]]$entry) {
+    if ($null -eq $entry -or $entry.Length -lt 0x10) { return $null }
+    $b = New-Object byte[] 16
+    [Array]::Copy($entry, 0, $b, 0, 16)
+    return ,$b
+}
+function Get-GptEntryStartLba([byte[]]$entry) {
+    if ($null -eq $entry -or $entry.Length -lt 0x28) { return -1 }
+    return [BitConverter]::ToUInt64($entry, 0x20)
+}
+
+# FAT12/16/32 引导扇区卷标；严格校验 FAT 签名 + 可打印 ASCII（防止无卷标 FAT32 误读）。
+function Get-FatLabelFromBpb([byte[]]$bpb) {
+    if ($null -eq $bpb -or $bpb.Length -lt 0x5A) { return '' }
+    $tag36 = [System.Text.Encoding]::ASCII.GetString($bpb, 0x36, 8).TrimEnd([char]0, [char]0x20)
+    $tag52 = [System.Text.Encoding]::ASCII.GetString($bpb, 0x52, 8).TrimEnd([char]0, [char]0x20)
+    if ($tag36 -notmatch '^FAT1[26]' -and $tag52 -notmatch '^FAT32') { return '' }
+    $raw = [System.Text.Encoding]::ASCII.GetString($bpb, 0x2B, 11)
+    for ($i = 0; $i -lt $raw.Length; $i++) {
+        $c = [int]$raw[$i]
+        if ($c -lt 0x20 -or $c -gt 0x7E) { return '' }
+    }
+    $label = $raw.TrimEnd([char]0x20).TrimEnd([char]0)
+    if (-not $label -or $label -eq 'NO NAME') { return '' }
+    return $label
+}
+
+# ext2/3/4 superblock：分区 +1024 处，s_magic@0x38=0xEF53，s_volume_name@0x78 共16字节。
+function Get-ExtLabelFromSuperblock([byte[]]$sb) {
+    if ($null -eq $sb -or $sb.Length -lt 0x88) { return '' }
+    $magic = [BitConverter]::ToUInt16($sb, 0x38)
+    if ($magic -ne 0xEF53) { return '' }
+    $raw = New-Object byte[] 16
+    [Array]::Copy($sb, 0x78, $raw, 0, 16)
+    $name = ''
+    for ($i = 0; $i -lt 16; $i++) {
+        $c = $raw[$i]
+        if ($c -eq 0) { break }
+        if ($c -lt 0x20 -or $c -gt 0x7E) { return '' }
+        $name += [char]$c
+    }
+    return $name.Trim()
+}
+
+function Get-RawFsLabel([string]$guid) {
+    # 遍历物理磁盘，从 GPT 找到 GUID 对应分区，先读 FAT 引导扇区，非 FAT 再读 ext superblock。
+    if (-not (Test-Guid $guid)) { return '' }
+    $target = Convert-GuidToGptBytes $guid
+    if ($null -eq $target) { return '' }
+    if (-not (Ensure-RawDiskApi)) { return '' }
+    $espType = Convert-GuidToGptBytes 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B'
+    for ($d = 0; $d -lt 16; $d++) {
+        $dev = "\\.\PhysicalDrive$d"
+        try {
+            $gpt = Invoke-RawDiskRead $dev 512 92
+            if ($null -eq $gpt -or $gpt.Length -lt 92) { continue }
+            $sig = [System.Text.Encoding]::ASCII.GetString($gpt, 0, 8)
+            if ($sig -ne 'EFI PART') { continue }
+            $ptLba = [BitConverter]::ToUInt64($gpt, 0x48)
+            $entrySize = [BitConverter]::ToUInt32($gpt, 0x54)
+            if ($entrySize -lt 128 -or $entrySize -gt 4096) { $entrySize = 128 }
+            $entryCount = [BitConverter]::ToUInt32($gpt, 0x50)
+            if ($entryCount -lt 1 -or $entryCount -gt 4096) { $entryCount = 128 }
+            $ptBytes = [uint32]($entrySize * $entryCount)
+            $table = Invoke-RawDiskRead $dev ([long]($ptLba * 512)) $ptBytes
+            if ($null -eq $table) { continue }
+            for ($off = 0; ($off + $entrySize) -le $table.Length; $off += $entrySize) {
+                $entry = New-Object byte[] ([int]$entrySize)
+                [Array]::Copy($table, $off, $entry, 0, [int]$entrySize)
+                if (-not (Test-BytesEqual (Get-GptEntryGuidBytes $entry) $target)) { continue }
+                $startLba = Get-GptEntryStartLba $entry
+                if ($startLba -lt 0) { continue }
+                $bpb = Invoke-RawDiskRead $dev ([long]($startLba * 512)) 512
+                if ($null -eq $bpb) { continue }
+                $label = Get-FatLabelFromBpb $bpb
+                if ($label) { return $label }
+                $sb = Invoke-RawDiskRead $dev ([long]($startLba * 512 + 1024)) 1024
+                if ($null -ne $sb) {
+                    $extLabel = Get-ExtLabelFromSuperblock $sb
+                    if ($extLabel) { return $extLabel }
+                }
+                if (Test-BytesEqual (Get-GptEntryTypeBytes $entry) $espType) { return 'EFI System Partition' }
+                return ''
+            }
+        } catch { continue }
+    }
+    return ''
+}
+
 function Resolve-VolumeLabel([string]$v) {
     # 把 menuentry 的 volume 行转成 rEFInd 标题里 from 后面显示的卷名。
     # GUID：反查分区名（EFI System Partition / Microsoft Reserved Partition），
     # 再退到文件系统类型 + " volume"；绝不把 GUID 原文写进 from。
     $s = if ($null -eq $v) { '' } else { $v.Trim() }
+    if ($s.Length -ge 2 -and (($s.StartsWith('"') -and $s.EndsWith('"')) -or ($s.StartsWith("'") -and $s.EndsWith("'")))) {
+        $s = $s.Substring(1, $s.Length - 2).Trim()
+    }
     if (-not $s) { return '' }
     if (-not (Test-Guid $s)) { return $s }
     $key = $s.Trim('{', '}').ToUpper()
     if ($script:VolLabelCache.ContainsKey($key)) { return $script:VolLabelCache[$key] }
     $label = ''
     try {
-        $part = Get-Partition -ErrorAction Stop | Where-Object { $_.Guid -and $_.Guid.ToString().ToUpper() -eq $key } | Select-Object -First 1
+        $part = Get-Partition -ErrorAction Stop | Where-Object { $_.Guid -and (([string]$_.Guid).Trim('{', '}').ToUpper()) -eq $key } | Select-Object -First 1
         if ($null -ne $part) {
             $vol = Get-Volume -Partition $part -ErrorAction SilentlyContinue
             $name = if ($null -ne $vol) { [string]$vol.FileSystemLabel } else { '' }
@@ -385,6 +561,8 @@ function Resolve-VolumeLabel([string]$v) {
             }
             if (-not $label -and $null -ne $vol -and $vol.FileSystem) { $label = [string]$vol.FileSystem + ' volume' }
         }
+        # 常规卷管理拿不到（分区无盘符/脱机/ext4 不识别）：裸读物理磁盘 FAT/ext superblock。
+        if (-not $label) { $label = Get-RawFsLabel $s }
     } catch { $label = '' }
     $script:VolLabelCache[$key] = $label
     return $label

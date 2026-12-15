@@ -6,10 +6,14 @@
 """
 import importlib.util
 import io
+import os
 import plistlib
+import struct
 import sys
+import tempfile
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock as mocklib
 
 ROOT = Path(__file__).resolve().parent.parent
 spec = importlib.util.spec_from_file_location("nb", ROOT / "macos" / "refind-next.py")
@@ -46,32 +50,160 @@ titles = ["Boot EFI\\OC\\OpenCore.efi from EFI System Partition", "Boot Windows 
 check("注入只命中配置opencore",
       [t for t in titles if nb._match_current(nb.injected_title("opencore", "EFI"), t)], [CFG_FULL])
 
-print("=== 3. GUID 反查四级回退 ===")
+print("=== 3. GUID 反查回退链（FsName卷标->FAT裸读->GPT分区名->IORegistryEntryName->类型volume）===")
 check("GUID识别", nb._is_guid(GUID), True)
 check("卷名非GUID", nb._is_guid("EFI"), False)
 _real_co = nb.subprocess.check_output
+_real_read_entry = nb.read_gpt_entry
+_real_read_bpb = nb._read_bpb
+_real_fat_parse = nb.fat_label_from_bpb
+_real_ext_parse = nb.ext_label_from_superblock
+_real_read_ext_sb = nb._read_ext_superblock
 
 
-def mock(payload):
+def mock(payload, entry=None, fat_label="", ext_label=""):
+    """entry: 模拟裸读 GPT 条目 dict；fat_label/ext_label: 模拟 FAT BPB / ext superblock 卷标。
+    无磁盘环境用 mock 注入。"""
     nb._VOL_LABEL_CACHE.clear()
+    nb._GPT_CACHE.clear()
     nb.subprocess.check_output = lambda *a, **kw: plistlib.dumps(payload)
+    nb.read_gpt_entry = lambda guid, whole=None: entry
+    nb._read_bpb = lambda whole, lba: b"FATLABEL"   # 占位，下面用 fat_label 覆写
+    nb._read_ext_superblock = lambda whole, lba: b"EXTSB"  # 占位，下面用 ext_label 覆写
+    nb.fat_label_from_bpb = lambda bpb: fat_label
+    nb.ext_label_from_superblock = lambda sb: ext_label
     return nb.resolve_volume_label(GUID)
 
 
 try:
-    check("卷标优先于分区名",
-          mock({"VolumeName": "MyESP", "IORegistryEntryName": "EFI System Partition"}), "MyESP")
-    check("空卷标->EFI System Partition",
+    check("卷标(diskutil FsName)优先于一切",
+          mock({"VolumeName": "MyESP", "IORegistryEntryName": "EFI System Partition"},
+               entry={"name": "GPTName", "start_lba": 1}, fat_label="FatLabel"), "MyESP")
+    check("空卷标+FAT卷标->FAT卷标(bazzite xboot场景)",
+          mock({"VolumeName": "", "IORegistryEntryName": "Untitled 3", "ParentWholeDisk": "disk0"},
+               entry={"name": "", "start_lba": 2048}, fat_label="bazzite_xboot"), "bazzite_xboot")
+    check("NO NAME+FAT卷标优先于GPT名",
+          mock({"VolumeName": "NO NAME", "IORegistryEntryName": "Untitled 3", "ParentWholeDisk": "disk0"},
+               entry={"name": "GPTName", "start_lba": 2048}, fat_label="bazzite_xboot"), "bazzite_xboot")
+    check("无FAT卷标->GPT分区名",
+          mock({"VolumeName": "", "IORegistryEntryName": "Untitled 3", "ParentWholeDisk": "disk0"},
+               entry={"name": "bazzite_xboot", "start_lba": 2048}, fat_label=""), "bazzite_xboot")
+    check("Untitled占位卷标不算FsName->继续裸读",
+          mock({"VolumeName": "Untitled 3", "IORegistryEntryName": "Untitled 3", "ParentWholeDisk": "disk0"},
+               entry={"name": "", "start_lba": 2048}, fat_label="bazzite_xboot"), "bazzite_xboot")
+    # xbootldr 是 ext4：非 FAT（fat_label 空）、GPT 名空、diskutil 给 Untitled 3，
+    # 必须靠裸读 ext superblock 拿到 bazzite_xboot（真机 32DCBC9C 场景）。
+    check("ext4 xboot: 非FAT+GPT空->ext superblock卷标",
+          mock({"VolumeName": "", "IORegistryEntryName": "Untitled 3", "ParentWholeDisk": "disk0"},
+               entry={"name": "", "start_lba": 2048}, fat_label="", ext_label="bazzite_xboot"), "bazzite_xboot")
+    check("ext卷标优先于GPT名",
+          mock({"VolumeName": "NO NAME", "IORegistryEntryName": "Untitled 3", "ParentWholeDisk": "disk0"},
+               entry={"name": "GPTName", "start_lba": 2048}, fat_label="", ext_label="bazzite_xboot"), "bazzite_xboot")
+    # ESP 不能被 ext 误伤：即使 ext 分支返回空，仍要回落到 IORegistryEntryName。
+    check("ESP无ext卷标->回落EFI System Partition",
+          mock({"VolumeName": "", "IORegistryEntryName": "EFI System Partition", "ParentWholeDisk": "disk0"},
+               entry={"name": "", "start_lba": 2048}, fat_label="", ext_label=""), "EFI System Partition")
+    check("都无->IORegistryEntryName(非占位)",
           mock({"VolumeName": "", "IORegistryEntryName": "EFI System Partition"}), "EFI System Partition")
-    check("NO NAME->EFI System Partition",
-          mock({"VolumeName": "NO NAME", "IORegistryEntryName": "EFI System Partition"}), "EFI System Partition")
+    check("GPT名通用->跳过->IORegistryEntryName",
+          mock({"VolumeName": "", "IORegistryEntryName": "EFI System Partition"},
+               entry={"name": "Microsoft Basic Data", "start_lba": 2048}, fat_label=""), "EFI System Partition")
     check("通用分区名跳过->类型volume",
           mock({"VolumeName": "", "IORegistryEntryName": "Microsoft basic data",
                 "FilesystemUserVisibleName": "MS-DOS (FAT32)"}), "MS-DOS (FAT32) volume")
-    check("全空->降级", mock({}), "")
+    check("全空->降级(省略from)", mock({}), "")
+
+    # 恢复真实函数（后面的字节级测试要用真实实现）
+    nb.read_gpt_entry = _real_read_entry
+    nb._read_bpb = _real_read_bpb
+    nb._read_ext_superblock = _real_read_ext_sb
+    nb.fat_label_from_bpb = _real_fat_parse
+    nb.ext_label_from_superblock = _real_ext_parse
+
+    # GUID 字节序转换
+    g = "F10D2B32-A0C1-4F8B-BE08-6A90F3BA073A"
+    check("GUID转GPT字节序(前3段小端)", nb._guid_to_gpt_bytes(g),
+          bytes.fromhex("322b0df1c1a08b4fbe086a90f3ba073a"))
+
+    # FAT BPB 卷标解析（纯函数，构造 512 字节引导扇区）
+    bpb = bytearray(512)
+    bpb[0x2B:0x36] = b"bazzite_xb"[:11].ljust(11, b" ")  # 11 字节卷标
+    bpb[0x52:0x5A] = b"FAT32   "  # FAT32 签名
+    check("FAT BPB解析卷标", nb.fat_label_from_bpb(bytes(bpb)), "bazzite_xb")
+    bpb2 = bytearray(512); bpb2[0x2B:0x36] = b"NO NAME    "; bpb2[0x36:0x3E] = b"FAT16   "
+    check("FAT BPB的NO NAME视为空", nb.fat_label_from_bpb(bytes(bpb2)), "")
+    bpb3 = bytearray(512); bpb3[0x2B:0x36] = b"bazzite_xb"; bpb3[0x52:0x5A] = b"EXFAT   "
+    check("非FAT签名->空", nb.fat_label_from_bpb(bytes(bpb3)), "")
+    # ESP 无卷标：0x2B 字节其实是 BPB 其他字段，含控制字符，必须判无效，
+    # 否则覆盖 IORegistryEntryName 的 "EFI System Partition"（ESP 标注消失的回归）。
+    bpb4 = bytearray(512); bpb4[0x2B:0x36] = bytes([0,2,0,0,0,1,0,6,0,0,0]); bpb4[0x52:0x5A] = b"FAT32   "
+    check("ESP控制字符卷标->空", nb.fat_label_from_bpb(bytes(bpb4)), "")
+    bpb5 = bytearray(512); bpb5[0x2B:0x36] = b"        "; bpb5[0x52:0x5A] = b"FAT32   "
+    check("ESP全空格卷标->空", nb.fat_label_from_bpb(bytes(bpb5)), "")
+
+    # ext2/3/4 superblock 卷标解析（真机布局：magic 0xEF53@0x38, label@0x78 共16字节）
+    sb = bytearray(1024)
+    struct.pack_into("<H", sb, 0x38, 0xEF53)
+    sb[0x78:0x88] = b"bazzite_xboot\x00\x00\x00"
+    check("ext superblock解析卷标", nb.ext_label_from_superblock(bytes(sb)), "bazzite_xboot")
+    sb_bad = bytearray(sb); struct.pack_into("<H", sb_bad, 0x38, 0x1234)
+    check("非ext magic->空", nb.ext_label_from_superblock(bytes(sb_bad)), "")
+    sb_empty = bytearray(sb); sb_empty[0x78:0x88] = bytes(16)
+    check("ext空卷标->空", nb.ext_label_from_superblock(bytes(sb_empty)), "")
+    sb_ctrl = bytearray(sb); sb_ctrl[0x78:0x88] = bytes([0,2,0,0]) + bytes(12)
+    check("ext控制字符->空", nb.ext_label_from_superblock(bytes(sb_ctrl)), "")
+    check("ext太短->空", nb.ext_label_from_superblock(b"\x00" * 0x40), "")
+
+    # 合成 GPT+FAT 镜像验证裸读（无需真盘/提权）
+    part_name = "bazzite_xboot"
+    ent = bytearray(128)
+    ent[0x10:0x20] = nb._guid_to_gpt_bytes(g)   # unique GUID
+    ent[0x20:0x28] = struct.pack("<Q", 3)        # 起始 LBA = 3
+    ent[0x38:0x80] = part_name.encode("utf-16-le").ljust(72, b"\x00")
+    hdr = bytearray(512); hdr[0:8] = b"EFI PART"
+    struct.pack_into("<Q", hdr, 72, 2); struct.pack_into("<I", hdr, 80, 1); struct.pack_into("<I", hdr, 84, 128)
+    fat_bpb = bytearray(512); fat_bpb[0x2B:0x36] = b"bazzite_xboot"[:11].ljust(11,b" "); fat_bpb[0x52:0x5A] = b"FAT32   "
+    # LBA0 MBR, LBA1 GPT头, LBA2 分区表, LBA3 FAT引导扇区
+    img = b"\x00"*512 + bytes(hdr) + bytes(ent).ljust(512, b"\x00") + bytes(fat_bpb)
+    tf = tempfile.NamedTemporaryFile(delete=False); tf.write(img); tf.close()
+    real_open = open
+    def fake_open(path, *a, **kw):
+        if path == "/dev/rdisk99": return real_open(tf.name, "rb")
+        return real_open(path, *a, **kw)
+    try:
+        with mocklib.patch("builtins.open", fake_open):
+            e = nb.read_gpt_entry(g, "disk99")
+            check("裸读GPT条目name", e and e["name"], part_name)
+            check("裸读GPT条目start_lba", e and e["start_lba"], 3)
+            check("裸读FAT卷标(BPB,11字节上限)", nb.raw_fat_label(g, "disk99"), "bazzite_xbo")
+    finally:
+        os.unlink(tf.name)
+
+    # 合成 GPT+ext4 镜像：分区起始 LBA3，ext superblock 在分区 +1024 处。
+    # 布局: MBR(512)+GPT头(512)+分区表(512)+[LBA3,LBA4 占位 1024]+ext sb(1024)
+    ext_sb = bytearray(1024)
+    struct.pack_into("<H", ext_sb, 0x38, 0xEF53)
+    ext_sb[0x78:0x88] = b"bazzite_xboot\x00\x00\x00"
+    ext_img = b"\x00"*512 + bytes(hdr) + bytes(ent).ljust(512, b"\x00") + b"\x00"*1024 + bytes(ext_sb)
+    tf2 = tempfile.NamedTemporaryFile(delete=False); tf2.write(ext_img); tf2.close()
+    def fake_open2(path, *a, **kw):
+        if path == "/dev/rdisk99": return real_open(tf2.name, "rb")
+        return real_open(path, *a, **kw)
+    try:
+        with mocklib.patch("builtins.open", fake_open2):
+            check("裸读ext superblock卷标", nb.raw_ext_label(g, "disk99"), "bazzite_xboot")
+            check("ext分区上FAT裸读->空(不误伤)", nb.raw_fat_label(g, "disk99"), "")
+    finally:
+        os.unlink(tf2.name)
 finally:
     nb.subprocess.check_output = _real_co
+    nb.read_gpt_entry = _real_read_entry
+    nb._read_bpb = _real_read_bpb
+    nb._read_ext_superblock = _real_read_ext_sb
+    nb.fat_label_from_bpb = _real_fat_parse
+    nb.ext_label_from_superblock = _real_ext_parse
     nb._VOL_LABEL_CACHE.clear()
+    nb._GPT_CACHE.clear()
 
 print("=== 4. parse_menu_entries: 自定义项 label 只留别名 + volume 解析 ===")
 CONF_TEXT = '''

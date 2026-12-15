@@ -1,0 +1,111 @@
+name: Script syntax check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  shell:
+    name: Bash / shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: bash -n on all .sh / .command
+        run: |
+          set -e
+          fail=0
+          while IFS= read -r -d '' f; do
+            if bash -n "$f"; then
+              echo "  OK   $f"
+            else
+              echo "  FAIL $f"
+              fail=1
+            fi
+          done < <(find . -type f \( -name '*.sh' -o -name '*.command' -o -name 'launch' \) -print0)
+          exit $fail
+
+  python:
+    name: Python compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v4
+      - name: Compile all Python sources
+        run: |
+          set -e
+          python3 -m py_compile macos/refind-next.py linux/refind-next.py
+
+  logic:
+    name: Logic tests (macOS + Linux rules)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/checkout@v4
+      - name: Run v0.2.0 logic tests
+        run: |
+          set -e
+          python3 tests/test_macos_logic.py
+          python3 tests/test_linux_logic.py
+
+  logic-windows:
+    name: Logic tests (Windows rules)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run v0.2.0 Windows logic tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\test_windows_logic.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  powershell:
+    name: PowerShell 5.1 parser
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Parse every .ps1 with the real PowerShell parser
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $fail = $false
+          Get-ChildItem -Recurse -Filter '*.ps1' | ForEach-Object {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              $_.FullName, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              Write-Host "  FAIL $($_.FullName)"
+              $errors | ForEach-Object { Write-Host "       $($_.Message)" }
+              $fail = $true
+            } else {
+              Write-Host "  OK   $($_.FullName)"
+            }
+          }
+          if ($fail) { exit 1 }
+
+  applescript:
+    name: AppleScript compile (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: osacompile every .applescript
+        run: |
+          set -e
+          for f in macos/app-src/*.applescript; do
+            out="$(mktemp).scpt"
+            if /usr/bin/osacompile -o "$out" "$f"; then
+              echo "  OK   $f"
+            else
+              echo "  FAIL $f"
+              rm -f "$out"
+              exit 1
+            fi
+            rm -f "$out"
+          done
