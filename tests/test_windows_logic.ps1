@@ -37,7 +37,9 @@ try {
 $script:MockRawEnabled = $false
 $script:MockRawSectors = @{}
 function Ensure-RawDiskApi { return $script:MockRawEnabled }
+$script:RawReadCalls = New-Object System.Collections.ArrayList
 function Invoke-RawDiskRead([string]$device, [long]$offset, [uint32]$count) {
+    [void]$script:RawReadCalls.Add("$device|$offset|$count")
     $key = "$device|$offset|$count"
     if ($script:MockRawSectors.ContainsKey($key)) { $v = $script:MockRawSectors[$key]; return ,$v }
     return $null
@@ -574,6 +576,75 @@ Check '失效:触发全盘扫描' ($script:GetPartitionCalls -contains 'scan') $
 $locB = @(Load-RefindLocation)
 Check '失效:缓存已刷新为新分区' $locB[0].Partition 1
 Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue
+
+Write-Host '=== 12. 真机形态固件：Get-Volume=NULL + ext superblock 裸读出 bazzite_xboot ==='
+# 真机实证（用户 nb-win-diag.ps1 输出）：
+#   - Get-Partition 找到 xbootldr 分区 DiskNumber=2 PartitionNumber=3
+#   - Get-Volume = NULL（Windows 侧拿不到卷标，不是拿到假名）
+#   - 真实卷标 bazzite_xboot 只在 ext superblock(+1024, magic EF53@0x38, name@0x78)
+# 旧代码请求 92 字节、物理盘按整扇区 512 返回，got != count 判失败 → 静默拿不到。
+# dfc9adb 修复为读整扇区 + got < count 才判失败，本固件复现完整调用链。
+$xbootGuid = '32DCBC9C-232C-4BE1-B433-37CED55CC644'
+$xbootPart = [pscustomobject]@{
+    Guid = [guid]$xbootGuid; DiskNumber = 2; PartitionNumber = 3
+    Offset = [int64]1048576; GptType = '{bc13c2ff-59e6-4262-a352-b275fd6f7172}'
+}
+$script:MockRawSectors = @{
+    '\\.\PhysicalDrive2|1048576|512' = $bpbNoFat
+    '\\.\PhysicalDrive2|1049600|1024' = $extSb
+}
+$script:MockRawEnabled = $true
+$script:MockPart = $xbootPart
+$script:MockVol = $null
+$script:MockAllVols = $null
+$script:VolLabelCache = @{}
+Check '真机形态:Get-Volume=NULL→裸读bazzite_xboot' (Resolve-VolumeLabel $xbootGuid) 'bazzite_xboot'
+
+# 裸读全失败 → 不凭空猜卷名，返回空串
+$script:MockRawSectors = @{}
+$script:VolLabelCache = @{}
+Check '裸读失败→空串不猜' (Resolve-VolumeLabel $xbootGuid) ''
+$script:MockRawEnabled = $false
+$script:MockPart = $null
+$script:MockVol = $null
+
+Write-Host '=== 13. 性能：已定位分区走 Offset 定点读，不全盘遍历（v0.3.1 变慢修复）==='
+# v0.3.1 变慢根因：每个卷名解析都遍历 PhysicalDrive0..15 读 GPT 头 + 分区表，
+# 分区定位不到时 16 盘全读一遍。v0.3.2 主路径用 Get-Partition 已定位分区的 Offset
+# 直接读 BPB(512) + ext superblock(+1024)，只读 2 次，不再全盘扫描。
+$perfGuid = '32DCBC9C-232C-4BE1-B433-37CED55CC644'
+$perfPart = [pscustomobject]@{
+    Guid = [guid]$perfGuid; DiskNumber = 2; PartitionNumber = 3
+    Offset = [int64]1048576; GptType = '{bc13c2ff-59e6-4262-a352-b275fd6f7172}'
+}
+$script:MockRawSectors = @{
+    '\\.\PhysicalDrive2|1048576|512' = $bpbNoFat
+    '\\.\PhysicalDrive2|1049600|1024' = $extSb
+}
+$script:MockRawEnabled = $true
+$script:MockPart = $perfPart
+$script:MockVol = $null
+$script:MockAllVols = $null
+$script:VolLabelCache = @{}
+$script:RawReadCalls.Clear()
+$perfLabel = Resolve-VolumeLabel $perfGuid
+Check '性能场景仍解析出bazzite_xboot' $perfLabel 'bazzite_xboot'
+# 断言：只读了 PhysicalDrive2 的 2 个定点偏移，没有碰 PhysicalDrive0/1 或其他盘
+Check '定点读次数=2' @($script:RawReadCalls).Count 2
+$otherDisks = @($script:RawReadCalls | Where-Object { $_ -notmatch 'PhysicalDrive2' })
+Check '未遍历其他物理盘' $otherDisks.Count 0
+# 断言：主路径代码结构——Resolve-VolumeLabel 先调 Get-RawFsLabelByOffset，失败才调 Get-RawFatLabel
+$rvFn = $text.IndexOf('function Resolve-VolumeLabel')
+$rvBody = $text.Substring($rvFn, $text.IndexOf('function New-InjectedTitle') - $rvFn)
+$idxOffsetCall = $rvBody.IndexOf('Get-RawFsLabelByOffset $s $part')
+$idxFatCall = $rvBody.IndexOf('Get-RawFatLabel $s')
+Check '主路径先Offset直读' ($idxOffsetCall -ge 0) $true
+Check 'Offset失败才回退全盘' (($idxOffsetCall -ge 0) -and ($idxFatCall -gt $idxOffsetCall)) $true
+$script:MockRawSectors = @{}
+$script:RawReadCalls.Clear()
+$script:MockRawEnabled = $false
+$script:MockPart = $null
+$script:MockVol = $null
 
 Write-Host ''
 Write-Host ("=== 结果: {0} PASS, {1} FAIL ===" -f $script:P, $script:F)
