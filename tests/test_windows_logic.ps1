@@ -451,7 +451,8 @@ Check 'ext太短→空串' (Get-ExtLabelFromSuperblock (New-Object byte[] 0x40))
 
 # 装载构造扇区到 mock：PhysicalDrive0 的 GPT 头 / 分区表 / BPB
 $script:MockRawSectors = @{
-    '\\.\PhysicalDrive0|512|92'      = $gptHdr92
+    # GPT 头按整扇区 512 读（v0.3.2 修复：物理盘驱动常按扇区粒度返回，读 92 字节会被判失败）
+    '\\.\PhysicalDrive0|512|512'     = $gptHdr
     '\\.\PhysicalDrive0|1024|16384'  = $gptTable
     '\\.\PhysicalDrive0|1048576|512' = $bpb
 }
@@ -496,6 +497,27 @@ Check 'ext sb缺失→空串' (Resolve-VolumeLabel $guid) ''
 $script:MockRawSectors = @{}
 $script:VolLabelCache = @{}
 Check '裸读无分区→空串' (Resolve-VolumeLabel $guid) ''
+
+# === 主路径：Get-Partition.Offset 直读，绕开 GPT 表遍历（v0.3.2 真机修复）===
+# 诊断实证 Get-Partition 能定位 xbootldr 分区，直接读它的 Offset 拿 ext superblock。
+# 用另一个 GUID 避免与上面用例的缓存串扰；Offset=1048576，BPB 全0，ext sb 在 +1024。
+$xguid = 'D7B56795-EB17-4536-AE09-AD98DA8E3C26'
+$xpart = [pscustomobject]@{
+    Guid = [guid]$xguid; DiskNumber = 0; PartitionNumber = 3
+    Offset = [int64]1048576; GptType = '{bc13c2ff-59e6-4262-a352-b275fd6f7172}'
+}
+$script:MockRawSectors = @{
+    '\\.\PhysicalDrive0|1048576|512' = $bpbNoFat
+    '\\.\PhysicalDrive0|1049600|1024' = $extSb
+}
+$script:MockRawEnabled = $true
+$script:VolLabelCache = @{}
+Check 'Offset直读ext4→bazzite_xboot' (Get-RawFsLabelByOffset $xguid $xpart) 'bazzite_xboot'
+# 无分区对象 → 空串（调用方再回退全盘遍历）
+Check 'Offset直读无part→空串' (Get-RawFsLabelByOffset $xguid $null) ''
+# 非GUID → 空串
+Check 'Offset直读非GUID→空串' (Get-RawFsLabelByOffset 'Windows' $xpart) ''
+$script:MockRawSectors = @{}
 $script:MockRawEnabled = $false
 
 Write-Host '=== 11. rEFInd 位置缓存：只加载目标 ESP，不全盘扫描 ==='

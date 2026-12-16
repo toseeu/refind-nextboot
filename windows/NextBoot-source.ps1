@@ -391,10 +391,12 @@ public static class RefindRawDisk {
     public const uint GENERIC_READ = 0x80000000;
     public const uint FILE_SHARE_READ = 0x00000001;
     public const uint FILE_SHARE_WRITE = 0x00000002;
+    public const uint FILE_SHARE_DELETE = 0x00000004;
     public const uint OPEN_EXISTING = 3;
     public const long FILE_BEGIN = 0;
     public static byte[] ReadAt(string device, long offset, uint count) {
-        IntPtr h = CreateFile(device, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        // FILE_SHARE_DELETE improves open success when diskmgmt/AV holds the volume.
+        IntPtr h = CreateFile(device, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
         if (h == new IntPtr(-1) || h == IntPtr.Zero) return null;
         try {
@@ -403,7 +405,8 @@ public static class RefindRawDisk {
             byte[] buf = new byte[count];
             uint got;
             if (!ReadFile(h, buf, count, out got, IntPtr.Zero)) return null;
-            if (got != count) return null;
+            // Accept any full read; do not require exact byte count.
+            if (got < count) return null;
             return buf;
         } finally { CloseHandle(h); }
     }
@@ -500,7 +503,9 @@ function Get-RawFsLabel([string]$guid) {
     for ($d = 0; $d -lt 16; $d++) {
         $dev = "\\.\PhysicalDrive$d"
         try {
-            $gpt = Invoke-RawDiskRead $dev 512 92
+            # 必须读整扇区 512：物理盘驱动常按扇区粒度返回，只读 92 字节会被 got(512)!=count(92) 判失败。
+            # 需要的字段 0x48/0x50/0x54 都在前 92 字节内，读满 512 后按同样偏移解析即可。
+            $gpt = Invoke-RawDiskRead $dev 512 512
             if ($null -eq $gpt -or $gpt.Length -lt 92) { continue }
             $sig = [System.Text.Encoding]::ASCII.GetString($gpt, 0, 8)
             if ($sig -ne 'EFI PART') { continue }
@@ -535,6 +540,30 @@ function Get-RawFsLabel([string]$guid) {
     return ''
 }
 
+# 主路径：用 Get-Partition 已经定位到的分区 DiskNumber/Offset 直接裸读文件系统卷标，
+# 绕开"遍历物理盘解析 GPT 表找 GUID"这段在真机失败的逻辑（诊断实证 Get-Partition 能找到分区）。
+function Get-RawFsLabelByOffset([string]$guid, $part) {
+    if ($null -eq $part -or -not (Test-Guid $guid)) { return '' }
+    if (-not (Ensure-RawDiskApi)) { return '' }
+    $disk = $part.DiskNumber
+    $offset = $part.Offset
+    if ($null -eq $disk -or $null -eq $offset) { return '' }
+    $dev = "\\.\PhysicalDrive$disk"
+    try {
+        $bpb = Invoke-RawDiskRead $dev ([long]$offset) 512
+        if ($null -ne $bpb) {
+            $label = Get-FatLabelFromBpb $bpb
+            if ($label) { return $label }
+        }
+        $sb = Invoke-RawDiskRead $dev ([long]($offset + 1024)) 1024
+        if ($null -ne $sb) {
+            $extLabel = Get-ExtLabelFromSuperblock $sb
+            if ($extLabel) { return $extLabel }
+        }
+    } catch { }
+    return ''
+}
+
 function Resolve-VolumeLabel([string]$v) {
     # 把 menuentry 的 volume 行转成 rEFInd 标题里 from 后面显示的卷名。
     # GUID：反查分区名（EFI System Partition / Microsoft Reserved Partition），
@@ -561,8 +590,12 @@ function Resolve-VolumeLabel([string]$v) {
             }
             if (-not $label -and $null -ne $vol -and $vol.FileSystem) { $label = [string]$vol.FileSystem + ' volume' }
         }
-        # 常规卷管理拿不到（分区无盘符/脱机/ext4 不识别）：裸读物理磁盘 FAT/ext superblock。
-        if (-not $label) { $label = Get-RawFsLabel $s }
+        # 常规卷管理拿不到（分区无盘符/脱机/ext4 不识别）：优先用已定位分区 Offset 裸读，
+        # 绕开遍历全盘 GPT；没定位到分区再回退到全盘遍历。
+        if (-not $label) {
+            $label = Get-RawFsLabelByOffset $s $part
+            if (-not $label) { $label = Get-RawFsLabel $s }
+        }
     } catch { $label = '' }
     $script:VolLabelCache[$key] = $label
     return $label
